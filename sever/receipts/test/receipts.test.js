@@ -46,10 +46,10 @@ function setup({ balanceUsd = 10, ip = '203.0.113.7', now } = {}) {
   return { dir, owner, svc, node, viewer, token, payload, receipt, ip, hosting };
 }
 
-test('preço: US$0,50 por 1000 min = US$0,0005/min; 1000 min na referência de 2,5 Mbps = US$0,50', () => {
-  assert.equal(pricing.USD_PER_VIEWER_MINUTE, 0.0005);
-  assert.ok(Math.abs(pricing.usdForBytes(pricing.REF_BYTES_PER_MINUTE * 1000) - 0.5) < 1e-9);
-  assert.ok(Math.abs(pricing.usdForBytes(1e9) - 0.02667) < 1e-4); // ≈ US$0,0267/GB
+test('preço: US$0,30 por 1000 min = US$0,0003/min; 1000 min na referência de 2,5 Mbps = US$0,30', () => {
+  assert.equal(pricing.USD_PER_VIEWER_MINUTE, 0.0003);
+  assert.ok(Math.abs(pricing.usdForBytes(pricing.REF_BYTES_PER_MINUTE * 1000) - 0.3) < 1e-9);
+  assert.ok(Math.abs(pricing.usdForBytes(1e9) - 0.016) < 1e-4); // ≈ US$0,016/GB
 });
 
 test('caminho feliz: recibo válido -> dono é cobrado -> nó recebe 70% do que foi cobrado', async () => {

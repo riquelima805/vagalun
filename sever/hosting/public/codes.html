@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vagalun – Templates & Scripts em Lua</title>
+<meta name="description" content="Scripts e templates em Lua para baixar de graça. Baixe e use na hora.">
+<link rel="icon" href="logo.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+<script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
+
+<style>
+  :root{
+    --red:#d4101f;
+    --red-dark:#a80a16;
+    --red-soft:#fdecee;
+    --ink:#111114;
+    --muted:#5b5b66;
+    --line:#ececf0;
+    --radius:18px;
+    --shadow:0 6px 24px rgba(20,20,30,.07);
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{font-family:'Inter',system-ui,sans-serif;color:var(--ink);background:#fafafb;line-height:1.5}
+  a{text-decoration:none;color:inherit}
+  button{font-family:inherit}
+  [data-lucide]{display:inline-block}
+  svg.lucide{width:1em;height:1em;stroke-width:2.2}
+
+  /* ---------- HEADER ---------- */
+  header{
+    position:sticky;top:0;z-index:50;background:rgba(255,255,255,.92);
+    backdrop-filter:blur(10px);border-bottom:1px solid var(--line);
+  }
+  .nav{
+    max-width:1280px;margin:0 auto;padding:12px 24px;
+    display:flex;align-items:center;gap:28px;
+  }
+  .brand{display:flex;align-items:center;gap:10px}
+  .brand img{width:46px;height:46px;object-fit:contain}
+  .brand .txt{line-height:1}
+  .brand .name{font-weight:900;font-size:28px;letter-spacing:-.5px}
+  .brand .name b{color:var(--red);font-weight:900}
+  .brand .sub{font-size:12px;font-weight:600;color:var(--ink);margin-top:3px}
+  .menu{display:flex;gap:6px;align-items:center}
+  .menu a{
+    display:flex;align-items:center;gap:8px;padding:10px 16px;border-radius:999px;
+    font-weight:600;font-size:14px;color:var(--ink);transition:.2s;
+  }
+  .menu a:hover{background:var(--red-soft);color:var(--red)}
+  .menu a.active{background:var(--red);color:#fff;box-shadow:0 6px 16px rgba(212,16,31,.3)}
+  .menu svg{width:18px;height:18px}
+  .search{
+    margin-left:auto;display:flex;align-items:center;gap:10px;
+    background:#f3f3f6;border:1px solid var(--line);border-radius:999px;
+    padding:11px 18px;width:300px;transition:.2s;
+  }
+  .search:focus-within{background:#fff;border-color:var(--red);box-shadow:0 0 0 4px var(--red-soft)}
+  .search svg{width:18px;height:18px;color:var(--muted);flex:none}
+  .search input{border:0;outline:0;background:transparent;font:inherit;font-size:14px;width:100%;color:var(--ink)}
+  .burger{display:none;margin-left:auto;background:none;border:0;cursor:pointer;padding:6px;color:var(--ink)}
+  .burger svg{width:28px;height:28px}
+
+  /* ---------- HERO ---------- */
+  .hero{
+    position:relative;overflow:hidden;min-height:290px;display:flex;align-items:center;
+    background:#fff url('banner.png') right center / cover no-repeat;
+    border-bottom:1px solid var(--line);
+  }
+  .hero::before{
+    content:"";position:absolute;inset:0;
+    background:linear-gradient(90deg,rgba(255,255,255,.96) 0%,rgba(255,255,255,.85) 38%,rgba(255,255,255,0) 62%);
+  }
+  .hero-in{position:relative;max-width:1280px;width:100%;margin:0 auto;padding:44px 24px}
+  .hero h1{
+    font-size:clamp(34px,5.2vw,62px);font-weight:900;letter-spacing:-2px;line-height:1.02;
+    max-width:760px;
+  }
+  .hero h1 em{color:var(--red);font-style:italic;font-weight:900}
+  .hero p{margin-top:16px;font-size:clamp(15px,1.5vw,19px);color:#3a3a44;max-width:560px}
+  .hero p b{color:var(--red);font-weight:700}
+  .hero .bar{width:90px;height:4px;border-radius:4px;background:var(--red);margin-top:22px}
+
+  /* ---------- LAYOUT ---------- */
+  main{max-width:1280px;margin:0 auto;padding:32px 24px 60px;display:grid;grid-template-columns:260px 1fr;gap:28px;align-items:start}
+
+  aside{position:sticky;top:90px;display:flex;flex-direction:column;gap:18px}
+  .cats{background:#fff;border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden}
+  .cats h3{
+    display:flex;align-items:center;gap:10px;background:linear-gradient(180deg,#e3162a,var(--red-dark));
+    color:#fff;padding:15px 18px;font-size:16px;font-weight:700;
+  }
+  .cats h3 svg{width:20px;height:20px}
+  .cats ul{list-style:none;padding:10px}
+  .cats li button{
+    width:100%;display:flex;align-items:center;gap:12px;padding:11px 12px;border:0;background:none;
+    border-radius:12px;font-size:15px;font-weight:500;color:var(--ink);cursor:pointer;text-align:left;transition:.15s;
+  }
+  .cats li button:hover{background:#f6f6f8}
+  .cats li button.active{background:var(--red-soft);color:var(--red);font-weight:700}
+  .cats li button svg{width:19px;height:19px;flex:none}
+  .cats li button .count{
+    margin-left:auto;font-size:12px;font-weight:700;background:#f0f0f4;color:var(--muted);
+    padding:2px 8px;border-radius:99px;
+  }
+  .cats li button.active .count{background:#fff;color:var(--red)}
+  .promo{
+    display:flex;align-items:center;gap:14px;background:linear-gradient(135deg,#fff,var(--red-soft));
+    border:1px solid #f4cfd3;border-radius:var(--radius);padding:16px;
+  }
+  .promo img{width:52px;height:52px;object-fit:contain}
+  .promo p{font-size:15px;font-weight:600;line-height:1.3}
+  .promo p b{color:var(--red);font-weight:900}
+
+  .head{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;gap:12px}
+  .head h2{font-size:24px;font-weight:800;padding-left:14px;border-left:4px solid var(--red);line-height:1.1}
+  .head small{color:var(--muted);font-weight:500;font-size:14px}
+
+  /* cards */
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:20px}
+  .card{
+    background:#fff;border:1px solid var(--line);border-radius:var(--radius);
+    box-shadow:var(--shadow);padding:12px;display:flex;flex-direction:column;gap:14px;
+    transition:transform .2s,box-shadow .2s;
+  }
+  .card:hover{transform:translateY(-4px);box-shadow:0 14px 34px rgba(20,20,30,.13)}
+  .thumb{
+    height:150px;border-radius:12px;position:relative;overflow:hidden;display:grid;place-items:center;
+    background:
+      linear-gradient(115deg,transparent 0 55%,rgba(212,16,31,.9) 55% 70%,transparent 70%),
+      linear-gradient(135deg,#17171c,#2a0a0e);
+  }
+  .thumb::after{
+    content:"";position:absolute;inset:0;
+    background:linear-gradient(60deg,transparent 0 78%,rgba(255,255,255,.12) 78% 82%,transparent 82%);
+  }
+  .thumb svg.big{width:58px;height:58px;stroke-width:1.5;color:#fff;position:relative;z-index:1;filter:drop-shadow(0 6px 10px rgba(0,0,0,.45))}
+  .thumb img{width:100%;height:100%;object-fit:cover;position:absolute;inset:0;z-index:2}
+  .tag{
+    position:absolute;top:10px;left:10px;z-index:3;background:rgba(255,255,255,.95);color:var(--red);
+    font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.5px;padding:4px 9px;border-radius:99px;
+  }
+  .card h4{font-size:16px;font-weight:700;padding:0 4px;line-height:1.3;min-height:42px}
+  .btn{
+    display:flex;align-items:center;justify-content:center;gap:9px;
+    background:linear-gradient(180deg,#e3162a,var(--red-dark));color:#fff;font-weight:700;font-size:15px;
+    padding:13px;border-radius:12px;box-shadow:0 6px 14px rgba(212,16,31,.28);transition:.2s;
+  }
+  .btn:hover{filter:brightness(1.08);transform:translateY(-1px)}
+  .btn svg{width:18px;height:18px;stroke-width:2.6}
+  .empty{
+    grid-column:1/-1;text-align:center;padding:60px 20px;color:var(--muted);
+    background:#fff;border:1px dashed #d9d9e0;border-radius:var(--radius);
+  }
+  .empty b{display:block;font-size:18px;color:var(--ink);margin-bottom:4px}
+
+  /* ---------- SOBRE / CONTATO ---------- */
+  .info{max-width:1280px;margin:0 auto;padding:0 24px 60px;display:grid;grid-template-columns:1fr 1fr;gap:20px}
+  .box{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:28px;box-shadow:var(--shadow)}
+  .box h3{font-size:20px;font-weight:800;margin-bottom:10px;padding-left:12px;border-left:4px solid var(--red)}
+  .box p{color:var(--muted);font-size:15px}
+  .box a.link{color:var(--red);font-weight:700}
+
+  footer{background:#111114;color:#b8b8c2;text-align:center;padding:26px 20px;font-size:14px}
+  footer b{color:#fff}
+  footer span{color:var(--red);font-weight:700}
+
+  /* ---------- RESPONSIVO ---------- */
+  @media (max-width:1000px){
+    .menu{display:none}
+    .burger{display:block}
+    .search{margin-left:0;width:auto;flex:1}
+    .nav{gap:14px}
+    .nav.open .menu{
+      display:flex;flex-direction:column;align-items:stretch;position:absolute;top:100%;left:0;right:0;
+      background:#fff;padding:12px 24px 18px;border-bottom:1px solid var(--line);box-shadow:var(--shadow);
+    }
+    main{grid-template-columns:1fr}
+    aside{position:static}
+    .cats ul{display:flex;flex-wrap:wrap;gap:6px}
+    .cats li{flex:none}
+    .cats li button{width:auto;padding:9px 14px;border:1px solid var(--line)}
+    .promo{display:none}
+  }
+  @media (max-width:640px){
+    .brand .sub{display:none}
+    .brand .name{font-size:24px}
+    .hero::before{background:rgba(255,255,255,.88)}
+    .info{grid-template-columns:1fr}
+    .search{padding:10px 14px}
+  }
+</style>
+</head>
+
+<body>
+
+<!-- ================= HEADER ================= -->
+<header>
+  <div class="nav" id="nav">
+    <a href="#" class="brand">
+      <img src="logo.png" alt="Logo Vagalun">
+      <div class="txt">
+        <div class="name">VAGA<b>LUN</b></div>
+        <div class="sub">Templates &amp; Scripts</div>
+      </div>
+    </a>
+
+    <nav class="menu">
+      <a href="#" class="active"><i data-lucide="house"></i>Home</a>
+      <a href="#scripts"><i data-lucide="code-xml"></i>Scripts</a>
+      <a href="#sobre"><i data-lucide="info"></i>Sobre</a>
+      <a href="#contato"><i data-lucide="mail"></i>Contato</a>
+    </nav>
+
+    <label class="search">
+      <i data-lucide="search"></i>
+      <input id="q" type="search" placeholder="Buscar scripts..." autocomplete="off">
+    </label>
+
+    <button class="burger" id="burger" aria-label="Menu"><i data-lucide="menu"></i></button>
+  </div>
+</header>
+
+<!-- ================= HERO ================= -->
+<section class="hero">
+  <div class="hero-in">
+    <h1>Scripts e Templates<br>para sua <em>criatividade!</em></h1>
+    <p>Baixe de graça, use na hora. Scripts completos em <b>Lua</b> para você levar seus projetos ainda mais longe.</p>
+    <div class="bar"></div>
+  </div>
+</section>
+
+<!-- ================= CONTEÚDO ================= -->
+<main id="scripts">
+  <aside>
+    <div class="cats">
+      <h3><i data-lucide="layout-grid"></i>Categorias</h3>
+      <ul id="catList"></ul>
+    </div>
+    <div class="promo">
+      <img src="logo.png" alt="">
+      <p>Desenvolva mais.<br>Com <b>VAGALUN</b>!</p>
+    </div>
+  </aside>
+
+  <section>
+    <div class="head">
+      <h2 id="title">Todos os Scripts</h2>
+      <small id="total"></small>
+    </div>
+    <div class="grid" id="grid"></div>
+  </section>
+</main>
+
+<section class="info">
+  <div class="box" id="sobre">
+    <h3>Sobre</h3>
+    <p>A Vagalun reúne scripts e templates em Lua, 100% gratuitos. A ideia é simples: você baixa, coloca no seu projeto e já usa. Tudo hospedado na melhor plataforma para Lua.</p>
+  </div>
+  <div class="box" id="contato">
+    <h3>Contato</h3>
+    <p>Quer sugerir um script ou reportar um link quebrado? Fale com a gente:<br>
+    <a class="link" href="mailto:"></a></p>
+  </div>
+</section>
+
+<footer>
+  <b>VAGA<span>LUN</span></b> · Templates &amp; Scripts em Lua · Downloads gratuitos
+</footer>
+
+<!-- A lista de scripts fica neste arquivo (edite pelo admin.html) -->
+<script src="scripts.js" charset="utf-8"></script>
+
+<script>
+const SCRIPTS = window.SCRIPTS || [];
+
+/* categorias: nome + ícone Lucide */
+const CATS = [
+  { name: "Todos",       icon: "library" },
+  { name: "Destaques",   icon: "star" },
+  { name: "Jogos",       icon: "gamepad-2" },
+  { name: "Utilitários", icon: "wrench" },
+  { name: "Sistemas",    icon: "box" },
+  { name: "Scripts",     icon: "zap" },
+  { name: "UI & HUD",    icon: "palette" },
+  { name: "Outros",      icon: "history" },
+];
+const ICON_BY_CAT = Object.fromEntries(CATS.map(c => [c.name, c.icon]));
+
+let current = "Todos";
+let query = "";
+
+const $grid  = document.getElementById("grid");
+const $cats  = document.getElementById("catList");
+const $title = document.getElementById("title");
+const $total = document.getElementById("total");
+
+const esc  = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const norm = s => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"");
+const icons = () => { if (window.lucide) lucide.createIcons(); };
+
+function countFor(name){
+  if(name === "Todos") return SCRIPTS.length;
+  if(name === "Destaques") return SCRIPTS.filter(s => s.featured).length;
+  return SCRIPTS.filter(s => s.category === name).length;
+}
+
+function renderCats(){
+  $cats.innerHTML = CATS.map(c => `
+    <li><button class="${c.name === current ? 'active' : ''}" data-cat="${esc(c.name)}">
+      <i data-lucide="${c.icon}"></i>${esc(c.name)}
+      <span class="count">${countFor(c.name)}</span>
+    </button></li>`).join("");
+}
+
+function filtered(){
+  return SCRIPTS.filter(s => {
+    const okCat = current === "Todos" ? true
+                : current === "Destaques" ? s.featured
+                : s.category === current;
+    const okQ = !query || norm(s.title + " " + s.category).includes(norm(query));
+    return okCat && okQ;
+  });
+}
+
+function renderGrid(){
+  const list = filtered();
+  $title.textContent = current === "Todos" ? "Todos os Scripts"
+                     : current === "Destaques" ? "Scripts em Destaque" : current;
+  $total.textContent = list.length + (list.length === 1 ? " script" : " scripts");
+
+  if(!list.length){
+    $grid.innerHTML = `<div class="empty"><b>Nenhum script encontrado</b>Tente outra busca ou categoria.</div>`;
+    return;
+  }
+
+  $grid.innerHTML = list.map(s => `
+    <article class="card">
+      <div class="thumb">
+        <span class="tag">${esc(s.category)}</span>
+        <i data-lucide="${ICON_BY_CAT[s.category] || 'folder'}" class="big"></i>
+        ${s.image ? `<img src="${esc(s.image)}" alt="${esc(s.title)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}
+      </div>
+      <h4>${esc(s.title)}</h4>
+      <a class="btn" href="${esc(s.link)}" target="_blank" rel="noopener noreferrer"><i data-lucide="download"></i>Download</a>
+    </article>`).join("");
+}
+
+function update(){ renderCats(); renderGrid(); icons(); }
+
+$cats.addEventListener("click", e => {
+  const b = e.target.closest("button[data-cat]");
+  if(!b) return;
+  current = b.dataset.cat;
+  update();
+});
+
+document.getElementById("q").addEventListener("input", e => {
+  query = e.target.value.trim();
+  renderGrid(); icons();
+});
+
+document.getElementById("burger").addEventListener("click", () => {
+  document.getElementById("nav").classList.toggle("open");
+});
+document.querySelectorAll(".menu a").forEach(a => a.addEventListener("click", () => {
+  document.getElementById("nav").classList.remove("open");
+}));
+
+update();
+</script>
+</body>
+</html>

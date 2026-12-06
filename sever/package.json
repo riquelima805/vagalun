@@ -6,7 +6,9 @@
   "scripts": {
     "start": "node server.js",
     "gateway": "node gateway/gateway.js",
-    "gateway:test": "node gateway/test/selftest.js"
+    "gateway:test": "node gateway/test/selftest.js",
+    "vtest": "node tools/vtest.cjs",
+    "vtest:fast": "node tools/vtest.cjs all --fast"
   },
   "dependencies": {
     "@coral-xyz/anchor": "^0.32.1",

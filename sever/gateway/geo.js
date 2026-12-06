@@ -91,7 +91,7 @@ let lastOkAt = 0;
 let timer = null;
 
 function setNodeGeo(obj) {
-  nodeGeo = new Map(Object.entries(obj || {}));
+  nodeGeo = new Map(Object.entries(obj || {}).filter(([id]) => !id.startsWith('lab-'))); // lab-* não é nó de armazenamento
   lastOkAt = Date.now();
 }
 

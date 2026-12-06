@@ -1,0 +1,25 @@
+# Signaling + gateway + nó semente (+ ferramentas) numa imagem só; o compose escolhe o comando.
+# Build a partir da RAIZ do repositório:  docker build -f docker/Dockerfile.sever .
+# Duas etapas: o compilador (g++/make) fica só na primeira e não vai para a imagem final.
+FROM node:20-bookworm-slim AS deps
+RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app/sever
+COPY sever/package.json sever/package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+
+FROM node:20-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+# pastas graváveis ANTES dos COPY (o código escreve ledger/arquivos ao lado dele); --chown evita um chown -R que duplica a camada
+RUN mkdir -p /app/sever /data && chown node:node /app /app/sever /data
+WORKDIR /app/sever
+COPY --from=deps --chown=node:node /app/sever/node_modules ./node_modules
+COPY --chown=node:node sever/ ./
+COPY --chown=node:node vagalun-node.js ./vagalun-node.js
+COPY --chown=node:node docker/sample-site /app/docker/sample-site
+COPY --chown=node:node docker/smoke.js /app/docker/smoke.js
+ENV NODE_ENV=production
+USER node
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "server.js"]

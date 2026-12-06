@@ -416,3 +416,4 @@ function createReferral(overrides = {}) {
 }
 
 module.exports = { createReferral, b58decode, verifyEd25519, codeOf, redeemMessage, CODE_RE };
+

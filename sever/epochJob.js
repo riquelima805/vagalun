@@ -1,5 +1,7 @@
 'use strict';
 
+require('./loadEnv').load([require('path').join(__dirname, '.env')], { tag: 'epochJob' });
+
 /**
  * Job de payout semanal (Bloco 2 da arquitetura: uptime + banda de
  * relay/live + provas free-tier, tudo já consolidado em pontos por
@@ -20,6 +22,7 @@ const { Connection, Keypair, PublicKey, SystemProgram } = require('@solana/web3.
 const { buildTree, getProof, leafHash } = require('./merkle');
 const { getSolUsdRate } = require('./priceFeed');
 const points = require('./points');
+const delivery = require('./receipts/deliveryLedger'); // crédito de entrega P2P (gateway escreve; só este job marca pago)
 
 const EPOCHS_DIR = process.env.EPOCHS_DIR || path.join(__dirname, 'epochs');
 if (!fs.existsSync(EPOCHS_DIR)) fs.mkdirSync(EPOCHS_DIR, { recursive: true });
@@ -116,20 +119,22 @@ async function runEpochJob(epochIdOverride) {
   }
 
   const solUsdRate = await getSolUsdRate();
-  const pubkeys = points.getAllPubkeys();
+  // Pontos (uptime/banda/provas) + entrega P2P por recibo (US$ já em dólar). Mesma carteira = uma folha só.
+  const pubkeys = [...new Set([...points.getAllPubkeys(), ...delivery.getAllPubkeys()])];
 
   const included = [];
   for (const pubkey of pubkeys) {
     const unpaidPoints = points.getUnpaidPoints(pubkey);
-    if (unpaidPoints <= 0) continue;
+    const deliveryUsd = delivery.getUnpaidUsd(pubkey);
+    if (unpaidPoints <= 0 && deliveryUsd <= 0) continue;
 
-    const usd = unpaidPoints * USD_PER_POINT;
-    if (usd < MIN_CLAIM_USD) continue; // fica pra próxima época — não mexe em pointsPaidOut
+    const usd = unpaidPoints * USD_PER_POINT + deliveryUsd;
+    if (usd < MIN_CLAIM_USD) continue; // fica pra próxima época — não mexe em pointsPaidOut nem no delivery-paid
 
     const lamports = Math.floor((usd / solUsdRate) * 1e9);
     if (lamports <= 0) continue;
 
-    included.push({ pubkey, unpaidPoints, usd, lamports });
+    included.push({ pubkey, unpaidPoints, deliveryUsd, usd, lamports });
   }
 
   if (included.length === 0) {
@@ -169,7 +174,8 @@ async function runEpochJob(epochIdOverride) {
   // lançar exceção antes daqui, nada foi marcado como pago e a próxima
   // chamada de runEpochJob() tenta de novo com os mesmos pontos.
   for (const it of included) {
-    points.markPointsPaid(it.pubkey, it.unpaidPoints);
+    if (it.unpaidPoints > 0) points.markPointsPaid(it.pubkey, it.unpaidPoints);
+    if (it.deliveryUsd > 0) delivery.markPaid(it.pubkey, it.deliveryUsd);
   }
   points.saveLedger();
 
@@ -185,6 +191,7 @@ async function runEpochJob(epochIdOverride) {
       pubkey: it.pubkey,
       amountLamports: it.lamports,
       amountUsd: Number(it.usd.toFixed(6)),
+      deliveryUsd: Number(it.deliveryUsd.toFixed(6)), // parte que veio de entrega P2P (recibos)
       proof: getProof(layers, i).map((buf) => buf.toString('hex')),
     })),
   };

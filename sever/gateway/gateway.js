@@ -32,6 +32,7 @@
 // GET/HEAD /raw/:fileId e as rotas de site suportam `Range: bytes=X-Y` e
 // respondem 206 Partial Content.
 //
+require('../loadEnv').load([require('path').join(__dirname, '.env'), require('path').join(__dirname, '..', '.env')], { tag: 'gateway' });
 const http = require('http');
 const crypto = require('crypto');
 const { URL } = require('url');
@@ -47,11 +48,30 @@ const { parseRange } = require('./range');
 const fs = require('fs');
 const path = require('path');
 const registryBackup = require('./registryBackup');
+
+// ---- Cobrança de entrega de vídeo (US$ 0,30/1000 min) -------------------------------------------------
+// Conta os bytes de vídeo/áudio que ESTE gateway escreveu (serveFile) e liquida em lote com o hosting, que
+// converte em minutos pelo bitrate real do vídeo e debita o dono. Sem HOSTING_URL + HOSTING_INTERNAL_TOKEN
+// o medidor fica desligado e a entrega NÃO é cobrada (avisado no boot).
+const hostingClient = require('../receipts/hostingClient').createHostingClient();
+const deliveryMeter = hostingClient ? require('../receipts/httpMeter').createHttpMeter({ hosting: hostingClient, log: console.warn }) : null;
+// Entrega P2P (celular -> navegador): o gateway não vê esses bytes, então o player assina recibos contra um
+// bilhete emitido em /p2p/:fileId e os manda a POST /receipts. Cada lote aceito vira cobrança no dono do vídeo
+// (hosting) e crédito de 70% na CARTEIRA do dono do celular (nodeId -> pubkey vem do signaling).
+const ownersDirectory = require('./ownersDirectory').createOwnersDirectory();
+const receiptSvc = hostingClient
+  ? require('../receipts/service').createReceiptService({ registry, hosting: hostingClient, resolvePayoutKey: ownersDirectory.resolve })
+  : null;
+const isMeteredMedia = (contentType) => /^(video|audio)\//i.test(contentType || '');
 const meshBridge = require('./meshBridge');
 const { rateLimited, clientIp } = require('./rateLimit');
+const reports = require('./reports'); // denúncias do player + lista de bloqueio (quarentena)
+const scanner = require('./scanner'); // analisador automático das denúncias (hash + provedor de IA)
+const evidence = require('./evidence'); // pacote de evidências (metadados) pras autoridades
 const geo = require('./geo');
 const edge = require('./edge');
 const metrics = require('./metrics');
+const functions = require('./functions');
 const { dashboardHtml } = require('./metricsDashboard');
 
 // Bundle do player oficial (@vagalun/player) — buildado a partir de
@@ -130,6 +150,21 @@ function checkAdmin(req, res) {
   return true;
 }
 
+// Token de admin VÁLIDO (não vale o modo dev sem token): o analisador de denúncias precisa baixar o arquivo
+// mesmo bloqueado pra revisar; o público não.
+function hasValidAdminToken(req) {
+  if (!ADMIN_TOKEN) return false;
+  const a = Buffer.from(String(req.headers['x-admin-token'] || ''));
+  const b = Buffer.from(ADMIN_TOKEN);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+// 451 = "Unavailable For Legal Reasons". true = já respondeu, quem chamou deve parar.
+function denyIfBlocked(req, res, fileId) {
+  if (!reports.isBlocked(fileId) || hasValidAdminToken(req)) return false;
+  sendJson(res, 451, { ok: false, error: 'conteúdo indisponível' }, { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
+  return true;
+}
+
 async function handleAdmin(req, res, pathname) {
   // Item 14 fix: token válido pula o rate limit por IP — esse limite existe
   // pra proteger contra brute-force/abuso anônimo, não pra travar o próprio
@@ -140,6 +175,20 @@ async function handleAdmin(req, res, pathname) {
     crypto.timingSafeEqual(Buffer.from(String(givenToken)), Buffer.from(ADMIN_TOKEN));
   if (!hasValidToken && rateLimited(`admin-ip:${clientIp(req)}`, 600, 60_000)) { sendRateLimited(res); return; }
   if (!checkAdmin(req, res)) return;
+
+  // Vagalun Functions (pacotes de backend Lua + lista de nós de computação)
+  if (pathname.startsWith('/admin/functions/')) return functions.handleAdmin(req, res, pathname);
+
+  // Denúncias do player (lista, bloquear, descartar, anotar veredito de IA)
+  if (pathname === '/admin/reports' || pathname.startsWith('/admin/reports/')) return reports.handleAdmin(req, res, pathname, { sendJson, readBody });
+
+  // Pacote de evidências (só metadados) de um arquivo: GET gera na hora; POST grava em data/evidence/ (0600)
+  if (pathname.startsWith('/admin/evidence/')) {
+    const fileId = decodeURIComponent(pathname.slice('/admin/evidence/'.length));
+    if (!fileId) { sendJson(res, 400, { ok: false, error: 'fileId obrigatório' }); return; }
+    if (req.method === 'GET') { sendJson(res, 200, { ok: true, evidence: evidence.build(fileId), saved: evidence.list(fileId) }); return; }
+    if (req.method === 'POST') { const f = evidence.write(fileId, { trigger: 'manual' }); sendJson(res, f ? 200 : 500, { ok: !!f, file: f && path.basename(f) }); return; }
+  }
 
   // DELETE /admin/files/:fileId — único método/rota fora do padrão "POST ou status"
   if (req.method === 'DELETE' && pathname.startsWith('/admin/files/')) {
@@ -184,6 +233,12 @@ async function handleAdmin(req, res, pathname) {
       }
       sendJson(res, 200, { ok: true });
     } else if (pathname === '/admin/files') {
+      // lista permanente: conteúdo confirmado não volta (o fileId nasce do conteúdo, então barra o reenvio)
+      if (body && body.fileId && reports.isDenied(body.fileId)) {
+        console.warn(`[reports] reenvio barrado: ${body.fileId} está na lista permanente`);
+        sendJson(res, 451, { ok: false, error: 'conteúdo indisponível' });
+        return;
+      }
       registry.registerFile(body);
       sendJson(res, 200, { ok: true, fileId: body.fileId, blocks: body.blocks.length });
       // Mesmo esquema do /admin/sites logo abaixo: sem isso, o arquivo fica só no
@@ -251,6 +306,7 @@ function visitorOf(req) {
 }
 
 async function serveFile(req, res, file, contentType, { etag, cacheControl, kind = 'raw' } = {}) {
+  if (denyIfBlocked(req, res, file.fileId)) return;
   const total = file.originalLength;
   const t0 = Date.now();
   const visitor = visitorOf(req);
@@ -345,6 +401,8 @@ async function serveFile(req, res, file, contentType, { etag, cacheControl, kind
   res.writeHead(status);
 
   let sent = 0;
+  // 'close' dispara no fim normal, no aborto do espectador (seek) e no erro — uma chamada cobre os três.
+  if (deliveryMeter && isMeteredMedia(contentType)) res.once('close', () => deliveryMeter.record(file.fileId, sent));
   try {
     let r = first;
     while (!r.done) {
@@ -368,6 +426,54 @@ const METRICS_CORS = {
   'Access-Control-Allow-Headers': 'Content-Type',
 };
 const BEACON_MAX_BYTES = 4096;
+
+// POST /receipts  { ticket, receipts: [{ node, bytes, sig }] } — o player manda com Content-Type text/plain
+// (CORS "simples", sendBeacon). Quem decide o que vale é receipts/ledger.js (assinatura, tetos, cumulativo).
+const RECEIPTS_MAX_BYTES = 16 * 1024;
+async function handleReceipts(req, res) {
+  if (req.method === 'OPTIONS') { res.writeHead(204, METRICS_CORS); res.end(); return; }
+  if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'use POST' }, METRICS_CORS); return; }
+  if (!receiptSvc) { sendJson(res, 503, { ok: false, error: 'recibos desligados neste gateway (sem HOSTING_URL/HOSTING_INTERNAL_TOKEN)' }, METRICS_CORS); return; }
+  if (rateLimited(`receipts:${clientIp(req)}`, 60, 60_000)) { sendRateLimited(res); return; }
+  const raw = await new Promise((resolve) => {
+    const chunks = [];
+    let total = 0, tooBig = false;
+    req.on('data', (c) => { total += c.length; if (total > RECEIPTS_MAX_BYTES) { tooBig = true; chunks.length = 0; return; } if (!tooBig) chunks.push(c); });
+    req.on('end', () => resolve(tooBig ? null : Buffer.concat(chunks)));
+    req.on('error', () => resolve(null));
+  });
+  if (!raw) { sendJson(res, 413, { ok: false, error: 'corpo grande demais' }, { ...METRICS_CORS, Connection: 'close' }); return; }
+  let body;
+  try { body = JSON.parse(raw.toString('utf8')); } catch { sendJson(res, 400, { ok: false, error: 'JSON inválido' }, METRICS_CORS); return; }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) { sendJson(res, 400, { ok: false, error: 'JSON inválido' }, METRICS_CORS); return; }
+  const r = receiptSvc.submit(body, clientIp(req));
+  sendJson(res, 200, { ok: !r.error, ...r }, METRICS_CORS);
+}
+
+// POST /report  { fileId, reason, note?, page?, at? } — botão "Denunciar" do player (text/plain, CORS simples).
+const REPORT_MAX_BYTES = 4096;
+async function handleReport(req, res) {
+  if (req.method === 'OPTIONS') { res.writeHead(204, METRICS_CORS); res.end(); return; }
+  if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'use POST' }, METRICS_CORS); return; }
+  const ip = clientIp(req);
+  if (rateLimited(`report:${ip}`, 8, 10 * 60_000)) { sendRateLimited(res); return; }
+  const raw = await new Promise((resolve) => {
+    const chunks = [];
+    let total = 0, tooBig = false;
+    req.on('data', (c) => { total += c.length; if (total > REPORT_MAX_BYTES) { tooBig = true; chunks.length = 0; return; } if (!tooBig) chunks.push(c); });
+    req.on('end', () => resolve(tooBig ? null : Buffer.concat(chunks)));
+    req.on('error', () => resolve(null));
+  });
+  if (!raw) { sendJson(res, 413, { ok: false, error: 'corpo grande demais' }, { ...METRICS_CORS, Connection: 'close' }); return; }
+  let body;
+  try { body = JSON.parse(raw.toString('utf8')); }
+  catch { sendJson(res, 400, { ok: false, error: 'JSON inválido' }, METRICS_CORS); return; }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) { sendJson(res, 400, { ok: false, error: 'JSON inválido' }, METRICS_CORS); return; }
+  const fileId = String(body.fileId || '');
+  if (!fileId || !registry.getFile(fileId)) { sendJson(res, 404, { ok: false, error: 'arquivo não encontrado' }, METRICS_CORS); return; }
+  const r = reports.submit({ fileId, reason: body.reason, note: body.note, page: body.page, at: body.at, host: req.headers['x-forwarded-host'] || req.headers.host, ip });
+  sendJson(res, r.ok ? 200 : 400, r.ok ? { ok: true, id: r.id } : r, METRICS_CORS);
+}
 
 async function handleMetrics(req, res, pathname) {
   if (req.method === 'OPTIONS') { res.writeHead(204, METRICS_CORS); res.end(); return; }
@@ -495,6 +601,8 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (pathname === '/receipts') return handleReceipts(req, res);
+  if (pathname === '/report') return handleReport(req, res);
   if (pathname.startsWith('/metrics/')) {
     return handleMetrics(req, res, pathname);
   }
@@ -503,6 +611,9 @@ const server = http.createServer(async (req, res) => {
   if (pathname.startsWith('/gw/') || pathname === '/sync/registry') {
     return handleGw(req, res, pathname);
   }
+
+  // Vagalun Functions: /api/* (conforme o vagalun.toml do site) vai pro nó de computação; antes do 405 porque aceita POST
+  if (await functions.tryHandle(req, res, pathname)) return;
 
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     sendJson(res, 405, { ok: false, error: 'método não permitido' });
@@ -596,6 +707,7 @@ const server = http.createServer(async (req, res) => {
     const file = registry.getFile(fileId);
     if (!file) { sendJson(res, 404, { ok: false, error: 'arquivo não encontrado' }); return; }
     if (!file.fileKeyB64) { sendJson(res, 403, { ok: false, error: 'arquivo não publicado para acesso via gateway' }); return; }
+    if (denyIfBlocked(req, res, file.fileId)) return;
     if (file.k !== 1) {
       sendJson(res, 409, { ok: false, error: 'arquivo não foi publicado em modo replicado (k=1) — sem P2P direto pra ele, use /raw/:fileId' });
       return;
@@ -641,6 +753,14 @@ const server = http.createServer(async (req, res) => {
     metrics.recordManifest(visitor);
     edge.onP2PAccess(file, visitor, ranked); // em background: nunca atrasa a resposta
 
+    // Bilhete de recibos: o player manda ?vk=<pubkey efêmera>. Sem vk (player antigo), sem bilhete = sem crédito
+    // pro nó (e sem cobrança pro dono) — o vídeo toca igual. Limitado por IP em receipts/ledger.js.
+    let receiptTicket = null;
+    if (receiptSvc) {
+      const vk = new URL(req.url, 'http://internal').searchParams.get('vk');
+      receiptTicket = receiptSvc.issueForP2P({ file, vk, ip: clientIp(req), nodes: holders.map((h) => h.relayNodeId) });
+    }
+
     sendJson(res, 200, {
       ok: true,
       fileId: file.fileId,
@@ -654,6 +774,12 @@ const server = http.createServer(async (req, res) => {
       visitorRegion: visitor.region,
       distanceKm: candidates[0].distanceKm,
       metricsUrl: '/metrics/player',
+      // Absoluto quando GATEWAY_PUBLIC_URL existe: o manifesto pode ter vindo pelo proxy do hosting, e o recibo
+      // precisa voltar pro MESMO gateway que emitiu o bilhete (o segredo do bilhete é por gateway).
+      ...(receiptTicket ? {
+        receiptTicket,
+        receiptsUrl: process.env.GATEWAY_PUBLIC_URL ? `${process.env.GATEWAY_PUBLIC_URL.replace(/\/+$/, '')}/receipts` : '/receipts',
+      } : {}),
       blocks: file.blocks.map((b) => ({ blockIndex: b.blockIndex, plainLength: b.plainLength, iv: b.iv, authTag: b.authTag })),
       signalingUrl: process.env.GATEWAY_SIGNALING_PUBLIC_URL || null,
       // lista (federação): o player usa a 1ª como preferida e as outras como failover
@@ -670,10 +796,32 @@ const server = http.createServer(async (req, res) => {
 if (require.main === module) {
   server.listen(PORT, () => {
     console.log(`Gateway HTTP (CDN lite) rodando na porta ${PORT}`);
+    scanner.start({ baseUrl: `http://127.0.0.1:${PORT}`, adminToken: ADMIN_TOKEN });
     if (!ADMIN_TOKEN) {
       console.warn('AVISO: GATEWAY_ADMIN_TOKEN não configurado — /admin/* está aberto. Defina a env var em produção.');
     }
+    if (!deliveryMeter) {
+      console.warn('AVISO: HOSTING_URL/HOSTING_INTERNAL_TOKEN ausentes — a entrega de vídeo NÃO está sendo cobrada.');
+    }
   });
+  if (receiptSvc) {
+    const settleMs = parseInt(process.env.RECEIPTS_SETTLE_INTERVAL_MS || '60000', 10);
+    if (!ownersDirectory.enabled) console.warn('AVISO: GATEWAY_OWNERS_TOKEN ausente — crédito P2P de nó com nome "node-…" fica "unclaimed" (não é pago a ninguém).');
+    // traz nodeId -> carteira ANTES de liquidar: crédito de nó sem dono conhecido vira "unclaimed" pra sempre
+    const settleReceipts = () => ownersDirectory.refresh().catch(() => {})
+      .then(() => { receiptSvc.ledger.save(); return receiptSvc.settleOnce(); })
+      .catch((e) => console.warn('[receipts] liquidação P2P falhou, repete com o mesmo lote:', e.message));
+    ownersDirectory.refresh({ force: true }).catch(() => {});
+    setInterval(() => receiptSvc.ledger.save(), 10_000).unref();
+    setInterval(settleReceipts, settleMs).unref();
+    for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => { try { receiptSvc.ledger.save(); } catch {} });
+  }
+  if (deliveryMeter) {
+    const settleMs = parseInt(process.env.RECEIPTS_SETTLE_INTERVAL_MS || '60000', 10);
+    setInterval(() => deliveryMeter.save(), 10_000).unref();
+    setInterval(() => deliveryMeter.settleOnce().catch((e) => console.warn('[delivery] liquidação falhou, repete com o mesmo lote:', e.message)), settleMs).unref();
+    for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => { try { deliveryMeter.save(); } catch {} process.exit(0); });
+  }
   registryBackup.start();
   gwDirectory.setSelf(process.env.GATEWAY_PUBLIC_URL || '');
   const syncSeeds = (process.env.GATEWAY_SYNC_SEEDS || '').split(',').map((x) => x.trim()).filter(Boolean);

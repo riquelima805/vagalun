@@ -1,0 +1,100 @@
+# Rede de teste completa em uma máquina: signaling + gateway + nó semente + nó Lua (Node).
+#   docker compose -f docker/compose.yml up -d --build
+#   docker compose -f docker/compose.yml run --rm smoke        # teste de ponta a ponta
+#   docker compose -f docker/compose.yml down -v               # apaga tudo
+# Roda da RAIZ do repositório (precisa de sever/, vagalun-node.js e lab-node/).
+# A imagem do sever é construída UMA vez (pelo signaling); gateway, seed-node e smoke só a reutilizam.
+x-sever: &sever
+  image: vagalun-sever:lab
+  restart: unless-stopped
+
+services:
+  signaling:
+    <<: *sever
+    build: { context: .., dockerfile: docker/Dockerfile.sever }
+    command: ["node", "server.js"]
+    environment:
+      PORT: "8787"
+      SIGNALING_ADMIN_TOKEN: ${ADMIN_TOKEN:-lab-admin-token}
+      GATEWAY_RELAY_NODE_ID: gateway-1
+    ports: ["8787:8787"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/nodes').then(()=>process.exit(0)).catch(()=>process.exit(1))"]   # /nodes exige token: qualquer resposta HTTP já prova que o servidor está de pé
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  gateway:
+    <<: *sever
+    working_dir: /app/sever/gateway
+    command: ["node", "gateway.js"]
+    depends_on:
+      signaling: { condition: service_healthy }
+    environment:
+      GATEWAY_PORT: "8788"
+      GATEWAY_ADMIN_TOKEN: ${ADMIN_TOKEN:-lab-admin-token}
+      GATEWAY_SIGNALING_URL: ws://signaling:8787
+      GATEWAY_SIGNALING_PUBLIC_URL: ws://localhost:8787
+      GATEWAY_RELAY_NODE_ID: gateway-1
+      FUNCTIONS_LAB_NODES: lab-docker1
+      GATEWAY_DATA_FILE: /data/gateway-data.json
+      GATEWAY_REPORTS_FILE: /data/reports.json
+      FUNCTIONS_DATA_FILE: /data/functions.json
+      FUNCTIONS_QUEUE_FILE: /data/functions-queue.json
+      FUNCTIONS_GATEWAY_KEY_FILE: /data/functions-gateway-key.json
+    volumes: [ "gateway-data:/data" ]
+    ports: ["8788:8788"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8788/gw/info').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  seed-node:            # nó de armazenamento/entrega em Node puro (faz o papel de um celular)
+    <<: *sever
+    command: ["node", "vagalun-node.js"]
+    depends_on:
+      gateway: { condition: service_healthy }
+    environment:
+      NODE_ID: seed-1
+      PORT: "9500"
+      DATA_DIR: /data
+      GATEWAY_ADMIN_URL: http://gateway:8788
+      GATEWAY_ADMIN_TOKEN: ${ADMIN_TOKEN:-lab-admin-token}
+      GATEWAY_HOST_FOR_PEERS: seed-node
+      SIGNALING_URL: ws://signaling:8787
+    volumes: [ "seed-data:/data" ]
+
+  lab-node:             # nó de backend Lua (Node + vl-host nativo)
+    build: { context: .., dockerfile: docker/Dockerfile.labnode }
+    image: vagalun-labnode:lab
+    restart: unless-stopped
+    depends_on:
+      gateway: { condition: service_healthy }
+    environment:
+      NODE_NAME: lab-docker1
+      SIGNALING_URLS: ws://signaling:8787
+      GATEWAY_URL: http://gateway:8788
+      GATEWAY_ADMIN_TOKEN: ${ADMIN_TOKEN:-lab-admin-token}
+      BACKUP_PASSPHRASE: senha-de-teste-local
+      BACKUP_INTERVAL_MIN: "5"
+    volumes: [ "labnode-data:/data" ]
+
+  smoke:                # roda uma vez: docker compose run --rm smoke
+    <<: *sever
+    restart: "no"
+    profiles: ["test"]
+    working_dir: /app/sever
+    command: ["node", "/app/docker/smoke.js"]
+    depends_on:
+      lab-node: { condition: service_started }
+      seed-node: { condition: service_started }
+    environment:
+      GATEWAY_URL: http://gateway:8788
+      SIGNALING_HTTP_URL: http://signaling:8787
+      GATEWAY_ADMIN_TOKEN: ${ADMIN_TOKEN:-lab-admin-token}
+
+volumes:
+  gateway-data:
+  seed-data:
+  labnode-data:

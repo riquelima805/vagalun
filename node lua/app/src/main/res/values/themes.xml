@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Fundo da janela = fundo do app (#F6F6F8), para não piscar escuro antes do Compose desenhar. -->
+    <style name="Theme.Lab" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F6F6F8</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

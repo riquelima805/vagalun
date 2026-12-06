@@ -1,0 +1,21 @@
+# Copie para .github/workflows/functions-lab.yml (não altera o apk.yml existente).
+name: functions-lab
+on:
+  push: { paths: ['functions-lab/**'] }
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: functions-lab } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - name: Núcleo nativo (Lua + SQLite) no host
+        run: make -C app/src/main/cpp/test
+      - name: SDK/NDK/CMake
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-34" >/dev/null
+      - name: Testes JVM + APK debug
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: functions-lab-apk, path: functions-lab/app/build/outputs/apk/debug/*.apk }

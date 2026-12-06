@@ -1,0 +1,28 @@
+[Unit]
+Description=Vagalun Functions Lab node (Node.js)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=vlab
+WorkingDirectory=/opt/vagalun-lab-node
+ExecStart=/usr/bin/node --max-old-space-size=128 src/index.js
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+# 1 GB de RAM: teto para o serviço (inclui os processos vl-host filhos) e proteção do resto do sistema
+MemoryMax=450M
+MemorySwapMax=0
+TasksMax=128
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/opt/vagalun-lab-node/data
+# se usar BACKUP_DIR/BACKUP_MIRROR_DIR fora de data/, acrescente-os em ReadWritePaths=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

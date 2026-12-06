@@ -51,6 +51,7 @@ function SiteDetail({ token }) {
   const [adsLoading, setAdsLoading] = useState(false)
   const [adsSaving, setAdsSaving] = useState(false)
   const [adsSaved, setAdsSaved] = useState(false)
+  const [adsNeedsRepublish, setAdsNeedsRepublish] = useState(false)
   const [adsError, setAdsError] = useState('')
 
   useEffect(() => {
@@ -190,6 +191,7 @@ function SiteDetail({ token }) {
         { headers: { Authorization: `Bearer ${token}` } }
       )
       setAds((prev) => ({ ...prev, ...response.data.adsConfig }))
+      setAdsNeedsRepublish(!!response.data.needsRepublish)
       setAdsSaved(true)
       setTimeout(() => setAdsSaved(false), 2200)
     } catch (error) {
@@ -841,6 +843,8 @@ function SiteDetail({ token }) {
                   )}
                   {adsSaving ? t('siteDetail.ads.saving') : adsSaved ? t('siteDetail.ads.saved') : t('siteDetail.ads.save')}
                 </button>
+
+                {adsNeedsRepublish && <p className="form-hint">{t('siteDetail.ads.republishHint')}</p>}
 
               </form>
             )}

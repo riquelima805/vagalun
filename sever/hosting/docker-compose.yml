@@ -1,0 +1,37 @@
+# docker compose up -d --build
+# web e worker usam a MESMA imagem e o MESMO volume de dados (SQLite em WAL compartilhado entre os dois).
+# Importante: o volume tem que ser DISCO LOCAL do host (volume nomeado ou bind mount local), nunca NFS/SMB:
+# o modo WAL do SQLite não funciona em sistema de arquivos de rede.
+x-hosting: &hosting
+  image: vagalun-hosting:latest
+  build: .
+  env_file: .env              # segredos ficam fora da imagem
+  restart: unless-stopped
+  volumes:
+    - hosting-data:/app/data
+    - hosting-sites:/app/sites
+    - hosting-uploads:/app/uploads
+    - hosting-drafts:/app/drafts
+  logging:                    # os logs já saem em JSON; aqui só limita o tamanho no disco do host
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+services:
+  web:
+    <<: *hosting
+    ports:
+      - "3000:3000"           # atrás de um proxy com TLS (Caddy/nginx/Traefik); defina TRUST_PROXY=1 no .env
+  worker:
+    <<: *hosting
+    command: ["node", "worker.js"]
+    healthcheck:
+      disable: true           # o worker não escuta porta
+    depends_on:
+      web:
+        condition: service_healthy   # o web aplica as migrações antes do worker abrir o mesmo banco
+
+volumes:
+  hosting-data:
+  hosting-sites:
+  hosting-uploads:
+  hosting-drafts:

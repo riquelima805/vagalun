@@ -1,0 +1,6 @@
+node_modules
+data
+.env
+native/vl-host
+native/sqlite3.o
+*.vlbak

@@ -1,0 +1,112 @@
+.sidebar {
+  width: 224px;
+  flex-shrink: 0;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border-default);
+  padding: 18px 12px;
+  display: flex;
+  flex-direction: column;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  z-index: 40;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 8px 22px;
+  color: var(--text-primary);
+}
+.brand .mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: #fff;
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+.brand .mark img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.brand span:last-child {
+  font-weight: 700;
+  font-size: 15px;
+  letter-spacing: .2px;
+}
+
+.sidebar .nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sidebar .nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  color: var(--text-tertiary);
+  font-size: 13.5px;
+  font-weight: 600;
+  transition: all var(--transition);
+}
+.sidebar .nav-item svg { flex-shrink: 0; opacity: .85; }
+.sidebar .nav-item:hover { background: var(--bg-muted); color: var(--text-primary); }
+.sidebar .nav-item.active { background: var(--primary-soft); color: var(--primary); }
+.sidebar .nav-item.active svg { opacity: 1; }
+
+.sidebar-foot {
+  margin-top: auto;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sidebar-foot .item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  color: var(--text-tertiary);
+  font-size: 13.5px;
+  font-weight: 600;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+  transition: all var(--transition);
+}
+.sidebar-foot .item:hover { background: var(--bg-muted); color: var(--text-primary); }
+.sidebar-foot .logout-item:hover { color: var(--primary); background: var(--primary-soft); }
+
+.sidebar-backdrop { display: none; }
+
+@media (max-width: 880px) {
+  .sidebar {
+    position: fixed;
+    left: 0; top: 0;
+    transform: translateX(-100%);
+    box-shadow: 0 0 0 1px var(--border-default);
+    transition: transform .22s ease;
+  }
+  .sidebar.open { transform: translateX(0); }
+  .sidebar-backdrop {
+    display: block;
+    position: fixed; inset: 0;
+    background: rgba(20,10,12,.35);
+    z-index: 39;
+  }
+}

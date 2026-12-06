@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Vagalun – Painel</title>
+<link rel="icon" href="logo.png">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+<script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
+<style>
+  :root{--red:#d4101f;--red-dark:#a80a16;--red-soft:#fdecee;--ink:#111114;--muted:#5b5b66;--line:#ececf0;--radius:16px;--shadow:0 6px 24px rgba(20,20,30,.07)}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:'Inter',system-ui,sans-serif;background:#fafafb;color:var(--ink);line-height:1.5}
+  svg.lucide{width:1em;height:1em;stroke-width:2.2}
+  header{background:#fff;border-bottom:1px solid var(--line);padding:12px 24px;display:flex;align-items:center;gap:12px}
+  header img{width:40px;height:40px;object-fit:contain}
+  header .name{font-weight:900;font-size:22px;letter-spacing:-.5px}
+  header .name b{color:var(--red)}
+  header .pill{margin-left:6px;background:var(--red-soft);color:var(--red);font-size:12px;font-weight:800;padding:4px 10px;border-radius:99px}
+  header a.back{margin-left:auto;display:flex;align-items:center;gap:6px;font-weight:600;font-size:14px;color:var(--muted)}
+  header a.back:hover{color:var(--red)}
+
+  .wrap{max-width:1200px;margin:0 auto;padding:28px 24px 60px;display:grid;grid-template-columns:380px 1fr;gap:24px;align-items:start}
+  .panel{background:#fff;border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);padding:22px}
+  .panel h2{font-size:18px;font-weight:800;margin-bottom:14px;padding-left:12px;border-left:4px solid var(--red)}
+  .stack{display:flex;flex-direction:column;gap:18px;position:sticky;top:20px}
+
+  label{display:block;font-size:13px;font-weight:700;margin:12px 0 6px}
+  input[type=text],select,textarea{
+    width:100%;border:1px solid #dcdce3;border-radius:10px;padding:11px 13px;font:inherit;font-size:14px;background:#fff;outline:0;transition:.15s;
+  }
+  textarea{resize:vertical;min-height:110px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
+  input:focus,select:focus,textarea:focus{border-color:var(--red);box-shadow:0 0 0 4px var(--red-soft)}
+  .check{display:flex;align-items:center;gap:8px;margin-top:14px;font-size:14px;font-weight:600;cursor:pointer}
+  .check input{width:17px;height:17px;accent-color:var(--red)}
+  .hint{font-size:12px;color:var(--muted);margin-top:5px}
+
+  .btn{
+    display:inline-flex;align-items:center;justify-content:center;gap:8px;border:0;cursor:pointer;
+    background:linear-gradient(180deg,#e3162a,var(--red-dark));color:#fff;font:inherit;font-weight:700;font-size:14px;
+    padding:12px 18px;border-radius:12px;box-shadow:0 6px 14px rgba(212,16,31,.25);transition:.2s;
+  }
+  .btn:hover{filter:brightness(1.08)}
+  .btn.full{width:100%;margin-top:16px}
+  .btn.ghost{background:#fff;color:var(--ink);border:1px solid #dcdce3;box-shadow:none}
+  .btn.ghost:hover{border-color:var(--red);color:var(--red);filter:none}
+  .btn svg{width:17px;height:17px}
+
+  .toolbar{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px}
+  .steps{font-size:14px;color:var(--muted);padding-left:18px;display:flex;flex-direction:column;gap:6px}
+  .steps b{color:var(--ink)}
+
+  table{width:100%;border-collapse:collapse}
+  th{font-size:12px;text-transform:uppercase;letter-spacing:.5px;color:var(--muted);text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
+  td{padding:11px 10px;border-bottom:1px solid var(--line);font-size:14px;vertical-align:middle}
+  td.t{font-weight:600}
+  td.l{color:var(--muted);max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+  .cat{background:var(--red-soft);color:var(--red);font-size:12px;font-weight:700;padding:3px 10px;border-radius:99px;white-space:nowrap}
+  .acts{display:flex;gap:4px;justify-content:flex-end}
+  .ib{border:0;background:none;cursor:pointer;padding:7px;border-radius:8px;color:var(--muted);display:grid;place-items:center}
+  .ib:hover{background:#f3f3f6;color:var(--ink)}
+  .ib.del:hover{background:var(--red-soft);color:var(--red)}
+  .ib.on{color:#e8a600}
+  .ib svg{width:18px;height:18px}
+  .empty{text-align:center;color:var(--muted);padding:30px 10px;font-size:14px}
+  .prev{margin-top:10px;height:130px;border-radius:12px;border:1px dashed #d4d4dc;background:#f6f6f8;color:var(--muted);
+    display:flex;align-items:center;justify-content:center;gap:8px;font-size:13px;overflow:hidden}
+  .prev img{width:100%;height:100%;object-fit:cover;display:block}
+  .prev svg{width:18px;height:18px}
+  .tcell{display:flex;align-items:center;gap:10px}
+  .mini{width:44px;height:32px;border-radius:7px;object-fit:cover;background:#eee;flex:none}
+  .status{font-size:13px;font-weight:600;color:var(--red);min-height:20px;margin-top:10px}
+
+  @media (max-width:900px){
+    .wrap{grid-template-columns:1fr}
+    .stack{position:static}
+    td.l,th.l{display:none}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <img src="logo.png" alt="">
+  <div class="name">VAGA<b>LUN</b></div>
+  <span class="pill">Painel</span>
+  <a class="back" href="index.html"><i data-lucide="arrow-left"></i>Ver site</a>
+</header>
+
+<div class="wrap">
+
+  <!-- ===== ESQUERDA: formulários ===== -->
+  <div class="stack">
+    <div class="panel">
+      <h2 id="formTitle">Adicionar script</h2>
+      <label for="fTitle">Título</label>
+      <input id="fTitle" type="text" placeholder="Ex: Sistema de Inventário">
+      <label for="fLink">Link de download</label>
+      <input id="fLink" type="text" placeholder="https://...">
+      <label for="fCat">Categoria</label>
+      <select id="fCat"></select>
+      <label class="check"><input id="fFeat" type="checkbox"> Mostrar em Destaques</label>
+      <label for="fImg">Link da imagem de capa <span style="font-weight:500;color:var(--muted)">(opcional)</span></label>
+      <input id="fImg" type="text" placeholder="https://site.com/capa.png">
+      <div class="prev" id="prev"><i data-lucide="image"></i><span>Pré-visualização da capa</span></div>
+      <p class="hint">Cole o link direto da imagem (termina em .png, .jpg, .webp...). Também aceita o nome de um arquivo que esteja na mesma pasta do site.</p>
+      <button class="btn full" id="btnSave"><i data-lucide="plus"></i><span>Adicionar</span></button>
+      <button class="btn ghost full" id="btnCancel" style="display:none;margin-top:8px"><i data-lucide="x"></i>Cancelar edição</button>
+      <div class="status" id="status"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Adicionar vários de uma vez</h2>
+      <textarea id="bulk" placeholder="Título | link | Categoria&#10;Título | link | Categoria | destaque"></textarea>
+      <p class="hint">Uma linha por script. Se a categoria for omitida, vai para "Scripts". No final você pode colocar o <b>link da capa</b> e/ou a palavra <b>destaque</b>. Ex: <code>Meu Script | https://link | Jogos | https://site.com/capa.png | destaque</code></p>
+      <button class="btn full" id="btnBulk"><i data-lucide="list-plus"></i>Adicionar lista</button>
+    </div>
+  </div>
+
+  <!-- ===== DIREITA: lista + publicar ===== -->
+  <div style="display:flex;flex-direction:column;gap:24px">
+    <div class="panel">
+      <h2>Publicar no site</h2>
+      <ol class="steps">
+        <li>Adicione, edite ou apague scripts pelos formulários.</li>
+        <li>Clique em <b>Baixar scripts.js</b>.</li>
+        <li>Envie esse arquivo para a hospedagem, <b>substituindo</b> o antigo.</li>
+      </ol>
+      <div class="toolbar" style="margin-top:16px;margin-bottom:0">
+        <button class="btn" id="btnDownload"><i data-lucide="download"></i>Baixar scripts.js</button>
+        <button class="btn ghost" id="btnCopy"><i data-lucide="copy"></i>Copiar conteúdo</button>
+        <button class="btn ghost" id="btnReset"><i data-lucide="rotate-ccw"></i>Descartar alterações</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Scripts <span id="count" style="color:var(--muted);font-weight:600;font-size:14px"></span></h2>
+      <table>
+        <thead><tr><th>Título</th><th>Categoria</th><th class="l">Link</th><th></th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+  </div>
+
+</div>
+
+<script src="scripts.js" charset="utf-8"></script>
+<script>
+const CATEGORIES = ["Jogos","Utilitários","Sistemas","Scripts","UI & HUD","Outros"];
+const KEY = "vagalun_rascunho";
+
+const original = () => JSON.parse(JSON.stringify(window.SCRIPTS || []));
+let list = null;
+try { const d = localStorage.getItem(KEY); if (d) list = JSON.parse(d); } catch(e){}
+if (!Array.isArray(list)) list = original();
+
+let editing = -1;
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const icons = () => { if (window.lucide) lucide.createIcons(); };
+const fixLink = l => { l = l.trim(); return (!l || l === "#" || /^(https?:|mailto:|\/|\.)/i.test(l)) ? l : "https://" + l; };
+
+/* link de imagem: aceita URL completa, "www..." ou nome de arquivo local */
+const fixImg = l => { l = l.trim(); return /^www\./i.test(l) ? "https://" + l : l; };
+const looksImg = x => /^(https?:\/\/|www\.)/i.test(x) || /\.(png|jpe?g|webp|gif|svg|avif)(\?.*)?$/i.test(x);
+
+function prevImg(){
+  const v = fixImg($("fImg").value);
+  const box = $("prev");
+  if (!v) { box.innerHTML = '<i data-lucide="image"></i><span>Pré-visualização da capa</span>'; icons(); return; }
+  box.innerHTML = '<img alt="" referrerpolicy="no-referrer">';
+  const img = box.querySelector("img");
+  img.onerror = () => { box.innerHTML = '<i data-lucide="image-off"></i><span>Não consegui carregar essa imagem. Confira o link.</span>'; icons(); };
+  img.src = v;
+}
+$("fImg").addEventListener("input", prevImg);
+
+$("fCat").innerHTML = CATEGORIES.map(c => `<option>${esc(c)}</option>`).join("");
+
+function persist(){
+  try { localStorage.setItem(KEY, JSON.stringify(list)); } catch(e){}
+  render();
+}
+function say(msg){ $("status").textContent = msg; if(msg) setTimeout(() => { if($("status").textContent === msg) $("status").textContent = ""; }, 3000); }
+
+function render(){
+  $("count").textContent = "(" + list.length + ")";
+  $("rows").innerHTML = list.length ? list.map((s, i) => `
+    <tr>
+      <td class="t"><div class="tcell">${s.image ? `<img class="mini" src="${esc(s.image)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}<span>${esc(s.title)}</span></div></td>
+      <td><span class="cat">${esc(s.category)}</span></td>
+      <td class="l">${esc(s.link)}</td>
+      <td><div class="acts">
+        <button class="ib ${s.featured ? 'on' : ''}" data-a="star" data-i="${i}" title="Destaque"><i data-lucide="star"></i></button>
+        <button class="ib" data-a="edit" data-i="${i}" title="Editar"><i data-lucide="pencil"></i></button>
+        <button class="ib del" data-a="del" data-i="${i}" title="Apagar"><i data-lucide="trash-2"></i></button>
+      </div></td>
+    </tr>`).join("") : `<tr><td colspan="4" class="empty">Nenhum script ainda. Adicione o primeiro ao lado.</td></tr>`;
+  icons();
+}
+
+function clearForm(){
+  editing = -1;
+  $("fTitle").value = ""; $("fLink").value = ""; $("fImg").value = ""; $("fFeat").checked = false; $("fCat").selectedIndex = 0;
+  $("formTitle").textContent = "Adicionar script";
+  $("btnSave").querySelector("span").textContent = "Adicionar";
+  $("btnCancel").style.display = "none";
+  prevImg();
+}
+
+$("btnSave").onclick = () => {
+  const title = $("fTitle").value.trim();
+  const link = fixLink($("fLink").value);
+  if (!title || !link) { say("Preencha o título e o link."); return; }
+  const item = { title, link, category: $("fCat").value };
+  if ($("fFeat").checked) item.featured = true;
+  if ($("fImg").value.trim()) item.image = fixImg($("fImg").value);
+  if (editing >= 0) list[editing] = item; else list.unshift(item);
+  clearForm(); persist(); say("Salvo! Não esqueça de baixar o scripts.js.");
+};
+$("btnCancel").onclick = clearForm;
+
+$("btnBulk").onclick = () => {
+  const lines = $("bulk").value.split("\n").map(l => l.trim()).filter(Boolean);
+  let added = 0;
+  const fresh = [];
+  for (const line of lines) {
+    const p = line.split("|").map(x => x.trim());
+    if (p.length < 2 || !p[0] || !p[1]) continue;
+    const extra = p.slice(2);
+    const feat = extra.some(x => x.toLowerCase().startsWith("destaque"));
+    const img  = extra.find(x => looksImg(x));
+    let cat = extra.find(x => x && !x.toLowerCase().startsWith("destaque") && !looksImg(x)) || "Scripts";
+    cat = CATEGORIES.find(c => c.toLowerCase() === cat.toLowerCase()) || "Outros";
+    const it = { title: p[0], link: fixLink(p[1]), category: cat };
+    if (feat) it.featured = true;
+    if (img) it.image = fixImg(img);
+    fresh.push(it); added++;
+  }
+  if (!added) { alert("Nenhuma linha válida. Use: Título | link | Categoria"); return; }
+  list = fresh.concat(list);
+  $("bulk").value = "";
+  persist();
+  alert(added + " script(s) adicionados.");
+};
+
+$("rows").addEventListener("click", e => {
+  const b = e.target.closest("button[data-a]");
+  if (!b) return;
+  const i = +b.dataset.i, a = b.dataset.a;
+  if (a === "del") {
+    if (confirm('Apagar "' + list[i].title + '"?')) { list.splice(i, 1); if (editing === i) clearForm(); persist(); }
+  } else if (a === "star") {
+    if (list[i].featured) delete list[i].featured; else list[i].featured = true;
+    persist();
+  } else if (a === "edit") {
+    const s = list[i]; editing = i;
+    $("fTitle").value = s.title; $("fLink").value = s.link; $("fImg").value = s.image || "";
+    $("fFeat").checked = !!s.featured; $("fCat").value = s.category;
+    prevImg();
+    $("formTitle").textContent = "Editar script";
+    $("btnSave").querySelector("span").textContent = "Salvar alteração";
+    $("btnCancel").style.display = "";
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+});
+
+function build(){
+  const rows = list.map(s => {
+    const o = { title: s.title, link: s.link, category: s.category };
+    if (s.featured) o.featured = true;
+    if (s.image) o.image = s.image;
+    return "  " + JSON.stringify(o) + ",";
+  });
+  return "window.SCRIPTS = [\n" + rows.join("\n") + "\n];\n";
+}
+
+$("btnDownload").onclick = () => {
+  const blob = new Blob([build()], { type: "text/javascript;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = "scripts.js";
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+$("btnCopy").onclick = async () => {
+  try { await navigator.clipboard.writeText(build()); alert("Conteúdo copiado!"); }
+  catch(e){ alert("Não consegui copiar. Use o botão Baixar."); }
+};
+$("btnReset").onclick = () => {
+  if (!confirm("Descartar tudo e voltar para o scripts.js que está na pasta?")) return;
+  try { localStorage.removeItem(KEY); } catch(e){}
+  list = original(); clearForm(); render();
+};
+
+render();
+</script>
+</body>
+</html>

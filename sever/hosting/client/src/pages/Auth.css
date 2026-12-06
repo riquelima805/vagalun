@@ -48,7 +48,7 @@
   margin-bottom: 34px;
 }
 
-.auth-icon {
+.auth-logo {
   width: 60px;
   height: 60px;
 
@@ -58,13 +58,22 @@
   align-items: center;
   justify-content: center;
 
-  color: var(--primary);
+  background: #fff;
 
-  background: var(--primary-soft);
-
-  border: 1px solid var(--primary-soft-border);
+  border: 1px solid var(--border-subtle);
 
   border-radius: var(--radius-lg);
+
+  overflow: hidden;
+
+  box-shadow: var(--shadow-float);
+}
+
+.auth-logo img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
 }
 
 .auth-header h1 {

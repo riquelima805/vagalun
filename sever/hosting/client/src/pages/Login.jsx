@@ -62,9 +62,9 @@ function Login({ onLogin }) {
 
         {/* Cabeçalho */}
         <div className="auth-header">
-          <div className="auth-icon">
-            <LogIn size={30} strokeWidth={2} />
-          </div>
+          <Link to="/" className="auth-logo">
+            <img src={`${import.meta.env.BASE_URL}logo.png`} alt="Vagalun" />
+          </Link>
 
           <h1>{t('auth.login.title')}</h1>
           <p>{t('auth.login.subtitle')}</p>

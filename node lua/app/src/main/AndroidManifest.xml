@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- só para ler RSSI/velocidade do Wi-Fi na telemetria (SSID não é lido) -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Android 14+: o tipo do serviço em primeiro plano é obrigatório. specialUse = sem timeout de horas (dataSync tem a partir do Android 15). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <application
+        android:name=".LabApp"
+        android:label="Vagalun Functions Lab"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="false"
+        android:extractNativeLibs="true"
+        android:theme="@style/Theme.Lab"
+        tools:targetApi="34">
+
+        <activity android:name=".ui.MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Nó: signaling + admissão + execução. Processo principal. -->
+        <service
+            android:name=".service.FunctionsService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Executa backends Lua de clientes confiáveis (teste fechado) e responde a requisições encaminhadas pelo relay" />
+        </service>
+
+        <!-- Banco SQLite por cliente, em processo próprio (não isolado: precisa abrir os arquivos do app). -->
+        <service android:name=".db.DbService" android:process=":db" android:exported="false" />
+
+        <!-- Lua em sandbox: processo ISOLADO (sem permissões, sem rede, sem acesso aos arquivos do app). -->
+        <service android:name=".sandbox.SandboxService" android:isolatedProcess="true" android:exported="false" />
+    </application>
+</manifest>

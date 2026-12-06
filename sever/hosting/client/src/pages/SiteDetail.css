@@ -1164,3 +1164,10 @@
 .ads-form > .btn-primary {
   align-self: flex-start;
 }
+
+.form-hint {
+  margin: 10px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary, #9fb3bd);
+}

@@ -1,170 +1,369 @@
-const ue = "wss://signal.vagalun.shop";
-class ve {
+const ke = ["wss://signal.vagalun.shop"], Re = [
+  "https://raw.githubusercontent.com/riquelima805/adla-nft-market/refs/heads/main/reley.json"
+], ae = "vagalun.signalers.learned.v1";
+function R(r) {
+  if (typeof r != "string") return null;
+  let e = r.trim();
+  return !e || (e.startsWith("https://") ? e = "wss://" + e.slice(8) : e.startsWith("http://") && (e = "ws://" + e.slice(7)), !/^wss?:\/\/[^\s/]+/.test(e)) ? null : e.replace(/\/+$/, "");
+}
+function Ue(r) {
+  const e = [];
+  if (!r || typeof r != "object") return e;
+  Array.isArray(r.signalers) && e.push(...r.signalers);
+  for (const t of ["signalingUrl", "url", "wss"]) typeof r[t] == "string" && e.push(r[t]);
+  return e.map(R).filter(Boolean);
+}
+class G {
   /**
-   * @param {object} opts
-   * @param {string} opts.selfNodeId
-   * @param {string} [opts.url] - default SIGNALING_URL (fixo)
-   * @param {boolean} [opts.autoReconnect]
+   * @param {object} [o]
+   * @param {string[]} [o.seeds]
+   * @param {string[]} [o.remoteLists]
+   * @param {boolean}  [o.allowInsecure] aceita ws:// (PC node sem TLS). Em página https o browser bloqueia mesmo assim.
+   * @param {number}   [o.maxLearned]
+   * @param {Storage}  [o.storage]
+   * @param {typeof fetch} [o.fetchImpl]
    */
-  constructor({ selfNodeId: e, url: t = ue, autoReconnect: s = !0, debug: n = !1 } = {}) {
-    if (!e) throw new Error("SignalingClient: selfNodeId é obrigatório");
-    this.url = t, this.selfNodeId = e, this.autoReconnect = s, this.ws = null, this._reconnectAttempt = 0, this._reconnectTimer = null, this._closedByUser = !1, this._log = n ? (...r) => console.log("[vagalun-p2p][signaling]", ...r) : () => {
-    }, this.onSignal = null, this.onStateChange = null, this.onPeerList = null, this.onPeerJoined = null, this.onPeerLeft = null, this.onRelayRequest = null, this.onRelayResponse = null, this.onError = null;
-  }
-  connect() {
-    this._closedByUser = !1, this._open();
-  }
-  _open() {
-    this._log("abrindo WebSocket pra", this.url, "(tentativa", this._reconnectAttempt + 1, ")");
-    let e;
+  constructor(e = {}) {
+    var t, s;
+    this.allowInsecure = (t = e.allowInsecure) != null ? t : !0, this.maxLearned = (s = e.maxLearned) != null ? s : 5, this.fetchImpl = e.fetchImpl || (typeof fetch == "function" ? fetch.bind(globalThis) : null), this.storage = "storage" in e ? e.storage : typeof localStorage != "undefined" ? localStorage : null, this._seeds = (e.seeds || ke).map(R).filter(Boolean), this._remoteUrls = e.remoteLists || Re, this._remote = [], this._learned = [], this._sources = [], this.onChange = null;
     try {
-      e = new WebSocket(this.url);
-    } catch (t) {
-      this._log("new WebSocket() lançou erro síncrono:", t && t.message), this._scheduleReconnect();
-      return;
-    }
-    this.ws = e, e.onopen = () => {
-      var t;
-      this._log("WebSocket aberto, enviando register com nodeId", this.selfNodeId), this._reconnectAttempt = 0, this._send({ type: "register", nodeId: this.selfNodeId }), (t = this.onStateChange) == null || t.call(this, !0);
-    }, e.onmessage = (t) => {
-      let s;
-      try {
-        s = JSON.parse(t.data);
-      } catch (n) {
-        this._log("mensagem não-JSON recebida, ignorando:", t.data);
-        return;
+      const n = this.storage && this.storage.getItem(ae);
+      if (n) {
+        const i = JSON.parse(n);
+        this._remote = (i.remote || []).map(R).filter(Boolean), this._learned = (i.learned || []).map(R).filter(Boolean).slice(0, this.maxLearned);
       }
-      this._log("mensagem recebida:", s.type, s), this._handleMessage(s);
-    }, e.onclose = (t) => {
-      var s;
-      this._log("WebSocket fechado — code:", t.code, "reason:", t.reason || "(vazio)", "wasClean:", t.wasClean), (s = this.onStateChange) == null || s.call(this, !1), this._closedByUser || this._scheduleReconnect();
-    }, e.onerror = (t) => {
-      this._log("WebSocket onerror (detalhe real geralmente só vem no onclose logo depois):", t);
-    };
-  }
-  _handleMessage(e) {
-    var t, s, n, r, a, c, o;
-    switch (e.type) {
-      case "signal":
-        (t = this.onSignal) == null || t.call(this, e.from, e.payload);
-        break;
-      case "peers":
-        (s = this.onPeerList) == null || s.call(this, Array.isArray(e.nodeIds) ? e.nodeIds : []);
-        break;
-      case "peer_joined":
-        (n = this.onPeerJoined) == null || n.call(this, e.nodeId);
-        break;
-      case "peer_left":
-        (r = this.onPeerLeft) == null || r.call(this, e.nodeId);
-        break;
-      case "relay": {
-        const l = e.payloadBase64 ? ie(e.payloadBase64) : null;
-        (a = this.onRelayRequest) == null || a.call(this, e.from, e.requestId, e.header, l);
-        break;
-      }
-      case "relay_response": {
-        const l = e.payloadBase64 ? ie(e.payloadBase64) : null;
-        (c = this.onRelayResponse) == null || c.call(this, e.from, e.requestId, e.header, l);
-        break;
-      }
-      case "error":
-      case "relay_error":
-        (o = this.onError) == null || o.call(this, e.reason || "erro_desconhecido", e.detail || null);
-        break;
+    } catch (n) {
     }
   }
-  _scheduleReconnect() {
-    if (!this.autoReconnect || this._closedByUser) return;
-    clearTimeout(this._reconnectTimer);
-    const e = Math.min(15e3, 1e3 * 2 ** this._reconnectAttempt);
-    this._log("reconectando em", e, "ms"), this._reconnectAttempt += 1, this._reconnectTimer = setTimeout(() => this._open(), e);
+  _ok(e) {
+    return this.allowInsecure || e.startsWith("wss://");
   }
-  sendSignal(e, t) {
-    this._send({ type: "signal", to: e, from: this.selfNodeId, payload: t });
+  /** Lista final, ordenada e sem duplicatas. */
+  urls() {
+    const e = /* @__PURE__ */ new Set(), t = [];
+    for (const s of [...this._seeds, ...this._remote, ...this._learned])
+      s && this._ok(s) && !e.has(s) && (e.add(s), t.push(s));
+    return t;
   }
-  sendRelay(e, t, s, n) {
-    const r = { type: "relay", to: e, requestId: t, header: s };
-    n && (r.payloadBase64 = ne(n)), this._send(r);
-  }
-  sendRelayResponse(e, t, s, n) {
-    const r = { type: "relay_response", to: e, requestId: t, header: s };
-    n && (r.payloadBase64 = ne(n)), this._send(r);
-  }
-  _send(e) {
-    this.ws && this.ws.readyState === WebSocket.OPEN && this.ws.send(JSON.stringify(e));
-  }
-  get connected() {
-    return !!this.ws && this.ws.readyState === WebSocket.OPEN;
-  }
-  disconnect() {
-    var e;
-    this._closedByUser = !0, clearTimeout(this._reconnectTimer);
+  _persist() {
     try {
-      (e = this.ws) == null || e.close(1e3, "bye");
-    } catch (t) {
+      this.storage && this.storage.setItem(ae, JSON.stringify({ remote: this._remote, learned: this._learned }));
+    } catch (e) {
     }
-    this.ws = null;
+  }
+  _changed() {
+    this._persist(), this.onChange && this.onChange(this.urls());
+  }
+  /** Chamado quando um signaler anuncia outros. Só acrescenta no fim, com teto. */
+  addLearned(e) {
+    const t = new Set(this.urls());
+    let s = !1;
+    for (const n of e || []) {
+      const i = R(n);
+      if (!(!i || !this._ok(i) || t.has(i))) {
+        if (this._learned.length >= this.maxLearned) break;
+        this._learned.push(i), t.add(i), s = !0;
+      }
+    }
+    return s && this._changed(), s;
+  }
+  /** Fonte extra (ex.: ler SignalerRecord on-chain). Deve devolver string[]. */
+  registerSource(e) {
+    this._sources.push(e);
+  }
+  /** Busca TODAS as listas remotas em paralelo; falha de uma não afeta as outras. */
+  async refreshRemote(e = 6e3) {
+    const t = [];
+    if (this.fetchImpl)
+      for (const o of this._remoteUrls)
+        t.push((async () => {
+          const a = typeof AbortController != "undefined" ? new AbortController() : null, l = a && setTimeout(() => a.abort(), e);
+          try {
+            const c = await this.fetchImpl(o, { signal: a && a.signal, cache: "no-store" });
+            return c.ok ? Ue(await c.json()) : [];
+          } catch (c) {
+            return [];
+          } finally {
+            l && clearTimeout(l);
+          }
+        })());
+    for (const o of this._sources) t.push(Promise.resolve().then(o).then((a) => (a || []).map(R).filter(Boolean)).catch(() => []));
+    const s = (await Promise.all(t)).flat();
+    if (!s.length) return !1;
+    const n = [...new Set(s)];
+    return n.length === this._remote.length && n.every((o, a) => o === this._remote[a]) ? !1 : (this._remote = n, this._changed(), !0);
   }
 }
-function ne(i) {
+const Be = "wss://signal.vagalun.shop", le = 1e3, $e = 3e4;
+function ce(r) {
+  if (typeof Buffer != "undefined") return Buffer.from(r).toString("base64");
   let e = "";
-  const t = i instanceof Uint8Array ? i : new Uint8Array(i);
-  for (let s = 0; s < t.length; s++) e += String.fromCharCode(t[s]);
+  for (let t = 0; t < r.length; t += 32768) e += String.fromCharCode.apply(null, r.subarray(t, t + 32768));
   return btoa(e);
 }
-function ie(i) {
-  const e = atob(i), t = new Uint8Array(e.length);
+function he(r) {
+  if (typeof Buffer != "undefined") return new Uint8Array(Buffer.from(r, "base64"));
+  const e = atob(r), t = new Uint8Array(e.length);
   for (let s = 0; s < e.length; s++) t[s] = e.charCodeAt(s);
   return t;
 }
-const we = 0, D = 1, K = 15 * 1024, be = 17, ke = new TextEncoder(), Ee = new TextDecoder();
-function Se(i) {
-  if (i instanceof Uint8Array) return i;
-  if (i instanceof ArrayBuffer) return new Uint8Array(i);
+const Oe = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+class Ne {
+  /**
+   * @param {object} o
+   * @param {string} o.selfNodeId
+   * @param {string|string[]} [o.url]        URL(s) preferida(s), ex.: a do bilhete /p2p do gateway. Entram NA FRENTE
+   *                                          dos seeds padrão, então o failover continua valendo. (fixed:true = só elas)
+   * @param {boolean} [o.fixed]
+   * @param {SignalerList} [o.list]          lista dinâmica (seeds + remoto + aprendidos)
+   * @param {number} [o.maxActive]           quantos signalers usar simultaneamente
+   * @param {() => object} [o.registerExtra] campos extras no register (pubkey/sig quando houver wallet)
+   * @param {typeof WebSocket} [o.WebSocketImpl]
+   */
+  constructor({ selfNodeId: e, url: t, list: s, fixed: n = !1, maxActive: i = 3, registerExtra: o, WebSocketImpl: a, debug: l = !1 } = {}) {
+    if (!e) throw new Error("SignalingClient: selfNodeId é obrigatório");
+    if (this.selfNodeId = e, this.maxActive = Math.max(1, i), this.registerExtra = o || null, this.WS = a || (typeof WebSocket != "undefined" ? WebSocket : null), this._log = l ? (...c) => console.log("[signaling]", ...c) : () => {
+    }, s) this.list = s;
+    else if (t) {
+      const c = Array.isArray(t) ? t : [t];
+      this.list = n ? new G({ seeds: c, remoteLists: [], storage: null }) : new G({ seeds: [...c, ...ke] });
+    } else this.list = new G();
+    this.list.onChange = () => this._reconcile(), this.onSignal = null, this.onStateChange = null, this.onPeerList = null, this.onPeerJoined = null, this.onPeerLeft = null, this.onRelayRequest = null, this.onRelayResponse = null, this.onError = null, this._links = /* @__PURE__ */ new Map(), this._known = /* @__PURE__ */ new Map(), this._seen = /* @__PURE__ */ new Map(), this._pendingSig = /* @__PURE__ */ new Map(), this._pendingRelay = /* @__PURE__ */ new Map(), this._relayOrigin = /* @__PURE__ */ new Map(), this._timer = null, this._closed = !0, this._wasConnected = !1;
+  }
+  /** URLs com conexão aberta agora (debug/painel). */
+  activeUrls() {
+    return [...this._links.values()].filter((e) => e.open).map((e) => e.url);
+  }
+  get connected() {
+    return this.activeUrls().length > 0;
+  }
+  connect() {
+    this._closed && (this._closed = !1, this._reconcile(), this._timer = setInterval(() => this._reconcile(), 3e3), this._timer.unref && this._timer.unref(), this.list.refreshRemote().catch(() => {
+    }));
+  }
+  disconnect() {
+    this._closed = !0, clearInterval(this._timer);
+    for (const e of this._links.values())
+      try {
+        e.ws && e.ws.close(1e3, "bye");
+      } catch (t) {
+      }
+    this._links.clear(), this._known.clear(), this._emitState();
+  }
+  // ---------- gerência de links ----------
+  _reconcile() {
+    if (this._closed || !this.WS) return;
+    const e = Date.now(), t = this.list.urls();
+    let s = [...this._links.values()].filter((n) => n.open || n.connecting).length;
+    for (const n of t) {
+      if (s >= this.maxActive) break;
+      let i = this._links.get(n);
+      i || (i = { url: n, ws: null, open: !1, connecting: !1, failures: 0, nextTry: 0, peers: /* @__PURE__ */ new Set() }, this._links.set(n, i)), !(i.open || i.connecting || i.nextTry > e) && (this._openLink(i), s++);
+    }
+    this._prune(e);
+  }
+  _openLink(e) {
+    e.connecting = !0;
+    let t;
+    try {
+      t = new this.WS(e.url);
+    } catch (s) {
+      this._linkDown(e, t);
+      return;
+    }
+    e.ws = t, t.onopen = () => {
+      if (e.ws !== t) return;
+      e.open = !0, e.connecting = !1, e.failures = 0;
+      const s = this.registerExtra ? this.registerExtra() : {};
+      t.send(JSON.stringify({ type: "register", nodeId: this.selfNodeId, ...s })), this._log("link aberto", e.url), this._emitState();
+    }, t.onmessage = (s) => {
+      let n;
+      try {
+        n = JSON.parse(s.data);
+      } catch (i) {
+        return;
+      }
+      this._onMessage(e, n);
+    }, t.onclose = () => this._linkDown(e, t), t.onerror = () => {
+    };
+  }
+  _linkDown(e, t) {
+    if (t && e.ws !== t) return;
+    const s = e.open;
+    e.open = !1, e.connecting = !1, e.ws = null, e.failures += 1, e.nextTry = Date.now() + Math.min(6e4, 1e3 * 2 ** Math.min(e.failures, 6)) + Math.random() * 500;
+    for (const [n, i] of this._known)
+      i.delete(e.url), i.size || this._known.delete(n);
+    e.peers.clear(), this._log("link caiu", e.url, "falhas", e.failures), s && this._emitState(), this._reconcile();
+  }
+  _emitState() {
+    const e = this.connected;
+    e !== this._wasConnected && (this._wasConnected = e, this.onStateChange && this.onStateChange(e));
+  }
+  // ---------- recepção ----------
+  _addSource(e, t) {
+    let s = this._known.get(e);
+    const n = !s;
+    return s || (s = /* @__PURE__ */ new Set(), this._known.set(e, s)), s.add(t), n;
+  }
+  _onMessage(e, t) {
+    var s;
+    switch (t.type) {
+      case "peers": {
+        const n = [];
+        for (const i of Array.isArray(t.nodeIds) ? t.nodeIds : [])
+          i !== this.selfNodeId && (e.peers.add(i), this._addSource(i, e.url) && n.push(i));
+        n.length && this.onPeerList && this.onPeerList(n);
+        break;
+      }
+      case "peer_joined":
+        t.nodeId && t.nodeId !== this.selfNodeId && this._addSource(t.nodeId, e.url) && this.onPeerJoined && this.onPeerJoined(t.nodeId);
+        break;
+      case "peer_left": {
+        const n = this._known.get(t.nodeId);
+        if (!n) break;
+        n.delete(e.url), n.size || (this._known.delete(t.nodeId), this.onPeerLeft && this.onPeerLeft(t.nodeId));
+        break;
+      }
+      case "signal": {
+        const n = t.payload;
+        if (n && typeof n == "object" && n._mid) {
+          if (this._seen.has(n._mid)) break;
+          this._seen.set(n._mid, Date.now());
+          const { _mid: i, ...o } = n;
+          this.onSignal && this.onSignal(t.from, o);
+        } else this.onSignal && this.onSignal(t.from, n);
+        break;
+      }
+      case "relay":
+        this._relayOrigin.set(`${t.from}:${t.requestId}`, e.url), this.onRelayRequest && this.onRelayRequest(t.from, t.requestId, t.header, t.payloadBase64 ? he(t.payloadBase64) : null);
+        break;
+      case "relay_response":
+        this._pendingRelay.delete(t.requestId), this.onRelayResponse && this.onRelayResponse(t.from, t.requestId, t.header, t.payloadBase64 ? he(t.payloadBase64) : null);
+        break;
+      case "relay_error": {
+        const n = this._pendingRelay.get(t.requestId);
+        if (n && this._resendRelay(t.requestId, n)) break;
+        this._pendingRelay.delete(t.requestId), this.onError && this.onError(t.reason || "relay_error", (s = t.requestId) != null ? s : null);
+        break;
+      }
+      case "error": {
+        if (t.reason === "peer_offline" && t.to) {
+          const n = this._pendingSig.get(t.to);
+          if (n) {
+            if (n.offline += 1, n.offline < n.sent) break;
+            this._pendingSig.delete(t.to);
+          }
+        }
+        this.onError && this.onError(t.reason || "erro_desconhecido", t.detail || t.to || null);
+        break;
+      }
+      case "signalers":
+        this.list.addLearned(t.urls);
+        break;
+    }
+  }
+  // ---------- envio ----------
+  _open() {
+    return [...this._links.values()].filter((e) => e.open);
+  }
+  _raw(e, t) {
+    try {
+      return e.ws.send(JSON.stringify(t)), !0;
+    } catch (s) {
+      return !1;
+    }
+  }
+  /** links que conhecem `to`; se nenhum conhece (lista ainda não chegou), todos os abertos. */
+  _targetsFor(e) {
+    const t = this._open(), s = t.filter((n) => (this._known.get(e) || /* @__PURE__ */ new Set()).has(n.url));
+    return s.length ? s : t;
+  }
+  sendSignal(e, t) {
+    const s = this._targetsFor(e);
+    if (!s.length) return;
+    const n = t && typeof t == "object" ? { ...t, _mid: Oe() } : t;
+    let i = 0;
+    for (const a of s) this._raw(a, { type: "signal", to: e, from: this.selfNodeId, payload: n }) && i++;
+    const o = this._pendingSig.get(e) || { sent: 0, offline: 0, t: 0 };
+    o.sent += i, o.t = Date.now(), this._pendingSig.set(e, o);
+  }
+  sendRelay(e, t, s, n) {
+    const i = { to: e, header: s, payload: n, tried: /* @__PURE__ */ new Set(), t: Date.now() };
+    this._pendingRelay.set(t, i), this._resendRelay(t, i) || (this._pendingRelay.delete(t), this.onError && this.onError("no_signaler", null));
+  }
+  _resendRelay(e, t) {
+    const s = this._targetsFor(t.to).find((i) => !t.tried.has(i.url)) || this._open().find((i) => !t.tried.has(i.url));
+    if (!s) return !1;
+    t.tried.add(s.url);
+    const n = { type: "relay", to: t.to, requestId: e, header: t.header };
+    return t.payload && (n.payloadBase64 = ce(t.payload)), this._raw(s, n);
+  }
+  sendRelayResponse(e, t, s, n) {
+    const i = this._relayOrigin.get(`${e}:${t}`);
+    this._relayOrigin.delete(`${e}:${t}`);
+    const o = i && this._links.get(i) && this._links.get(i).open && this._links.get(i) || this._targetsFor(e)[0];
+    if (!o) return;
+    const a = { type: "relay_response", to: e, requestId: t, header: s };
+    n && (a.payloadBase64 = ce(n)), this._raw(o, a);
+  }
+  _prune(e) {
+    if (this._seen.size > le) {
+      const t = [...this._seen.entries()].sort((s, n) => s[1] - n[1]).slice(0, this._seen.size - le / 2);
+      for (const [s] of t) this._seen.delete(s);
+    }
+    for (const [t, s] of this._pendingSig) e - s.t > 1e4 && this._pendingSig.delete(t);
+    for (const [t, s] of this._pendingRelay) e - s.t > $e && this._pendingRelay.delete(t);
+    this._relayOrigin.size > 2e3 && this._relayOrigin.clear();
+  }
+}
+const qe = 0, H = 1, X = 15 * 1024, Fe = 17, De = new TextEncoder(), He = new TextDecoder();
+function ze(r) {
+  if (r instanceof Uint8Array) return r;
+  if (r instanceof ArrayBuffer) return new Uint8Array(r);
   throw new Error("payload precisa ser Uint8Array ou ArrayBuffer");
 }
-function Te(i, e) {
-  const t = ke.encode(JSON.stringify(i || {})), s = e ? Se(e) : new Uint8Array(0), n = new Uint8Array(4 + t.length + s.length);
+function Ve(r, e) {
+  const t = De.encode(JSON.stringify(r || {})), s = e ? ze(e) : new Uint8Array(0), n = new Uint8Array(4 + t.length + s.length);
   return new DataView(n.buffer).setUint32(0, t.length, !1), n.set(t, 4), n.set(s, 4 + t.length), n;
 }
-function re(i, e, t, s) {
-  const n = Te(t, s), r = n.length, a = Math.max(1, Math.ceil(r / K)), c = [];
-  for (let o = 0; o < a; o++) {
-    const l = o * K, d = Math.min(l + K, r), m = d - l, f = new ArrayBuffer(be + m), y = new DataView(f);
+function de(r, e, t, s) {
+  const n = Ve(t, s), i = n.length, o = Math.max(1, Math.ceil(i / X)), a = [];
+  for (let l = 0; l < o; l++) {
+    const c = l * X, h = Math.min(c + X, i), m = h - c, d = new ArrayBuffer(Fe + m), _ = new DataView(d);
     let u = 0;
-    y.setUint8(u, i), u += 1, y.setInt32(u, e, !1), u += 4, y.setInt32(u, o, !1), u += 4, y.setInt32(u, a, !1), u += 4, y.setInt32(u, r, !1), u += 4, m > 0 && new Uint8Array(f, u, m).set(n.subarray(l, d)), c.push(f);
+    _.setUint8(u, r), u += 1, _.setInt32(u, e, !1), u += 4, _.setInt32(u, l, !1), u += 4, _.setInt32(u, o, !1), u += 4, _.setInt32(u, i, !1), u += 4, m > 0 && new Uint8Array(d, u, m).set(n.subarray(c, h)), a.push(d);
   }
-  return c;
+  return a;
 }
-function Ae(i) {
-  const e = new DataView(i);
+function We(r) {
+  const e = new DataView(r);
   let t = 0;
   const s = e.getUint8(t);
   t += 1;
   const n = e.getInt32(t, !1);
   t += 4;
-  const r = e.getInt32(t, !1);
+  const i = e.getInt32(t, !1);
+  t += 4;
+  const o = e.getInt32(t, !1);
   t += 4;
   const a = e.getInt32(t, !1);
-  t += 4;
-  const c = e.getInt32(t, !1);
-  if (t += 4, a < 1 || a > 1e6)
-    throw new Error(`totalChunks inválido: ${a}`);
-  if (c < 0 || c > 256 * 1024 * 1024)
-    throw new Error(`totalLength inválido: ${c}`);
-  if (r < 0 || r >= a)
-    throw new Error(`chunkIndex fora do range: ${r}/${a}`);
-  const o = new Uint8Array(i, t).slice();
-  return { type: s, requestId: n, chunkIndex: r, totalChunks: a, totalLength: c, chunkBytes: o };
+  if (t += 4, o < 1 || o > 1e6)
+    throw new Error(`totalChunks inválido: ${o}`);
+  if (a < 0 || a > 256 * 1024 * 1024)
+    throw new Error(`totalLength inválido: ${a}`);
+  if (i < 0 || i >= o)
+    throw new Error(`chunkIndex fora do range: ${i}/${o}`);
+  const l = new Uint8Array(r, t).slice();
+  return { type: s, requestId: n, chunkIndex: i, totalChunks: o, totalLength: a, chunkBytes: l };
 }
-function Me(i) {
-  const t = new DataView(i.buffer, i.byteOffset, i.byteLength).getUint32(0, !1);
+function je(r) {
+  const t = new DataView(r.buffer, r.byteOffset, r.byteLength).getUint32(0, !1);
   if (t < 0 || t > 4 * 1024 * 1024)
     throw new Error(`header de tamanho inválido: ${t}`);
-  const s = i.subarray(4, 4 + t), n = JSON.parse(Ee.decode(s)), r = i.subarray(4 + t), a = r.length > 0 ? r.slice() : null;
-  return { header: n, payload: a };
+  const s = r.subarray(4, 4 + t), n = JSON.parse(He.decode(s)), i = r.subarray(4 + t), o = i.length > 0 ? i.slice() : null;
+  return { header: n, payload: o };
 }
-class Pe {
+class Qe {
   constructor() {
     this._inProgress = /* @__PURE__ */ new Map();
   }
@@ -178,54 +377,54 @@ class Pe {
     if (s || (s = { totalLength: e.totalLength, chunks: new Array(e.totalChunks).fill(null), received: 0 }, this._inProgress.set(t, s)), e.chunkIndex < 0 || e.chunkIndex >= s.chunks.length || (s.chunks[e.chunkIndex] === null && (s.chunks[e.chunkIndex] = e.chunkBytes, s.received += 1), s.received < s.chunks.length)) return null;
     this._inProgress.delete(t);
     const n = new Uint8Array(s.totalLength);
-    let r = 0;
-    for (const o of s.chunks)
-      n.set(o, r), r += o.length;
-    const { header: a, payload: c } = Me(n);
-    return { type: e.type, requestId: e.requestId, header: a, payload: c };
+    let i = 0;
+    for (const l of s.chunks)
+      n.set(l, i), i += l.length;
+    const { header: o, payload: a } = je(n);
+    return { type: e.type, requestId: e.requestId, header: o, payload: a };
   }
   /** Descarta transferências incompletas — chamar no close() do transport. */
   clear() {
     this._inProgress.clear();
   }
 }
-function xe() {
+function Ke() {
   return [
     { urls: "stun:stun.l.google.com:19302" },
     { urls: "stun:stun1.l.google.com:19302" },
     { urls: "stun:stun.cloudflare.com:3478" }
   ];
 }
-const Le = 2e4, ae = 2 * 1024 * 1024, Ie = 15;
-function Ce(i) {
-  return i.bufferedAmount <= ae ? Promise.resolve() : new Promise((e) => {
+const Je = 2e4, ue = 2 * 1024 * 1024, Ge = 15;
+function Xe(r) {
+  return r.bufferedAmount <= ue ? Promise.resolve() : new Promise((e) => {
     const t = () => {
-      if (i.readyState !== "open" || i.bufferedAmount <= ae) {
+      if (r.readyState !== "open" || r.bufferedAmount <= ue) {
         e();
         return;
       }
-      setTimeout(t, Ie);
+      setTimeout(t, Ge);
     };
     t();
   });
 }
-async function oe(i, e, t) {
+async function fe(r, e, t) {
   for (const s of e) {
-    if (i.readyState !== "open")
-      return t('canal não está mais "open" no meio do envio dos chunks (readyState:', i.readyState, ")"), !1;
-    await Ce(i);
+    if (r.readyState !== "open")
+      return t('canal não está mais "open" no meio do envio dos chunks (readyState:', r.readyState, ")"), !1;
+    await Xe(r);
     try {
-      i.send(s);
+      r.send(s);
     } catch (n) {
       return t("dc.send() lançou erro mandando chunk:", n && n.message), !1;
     }
   }
   return !0;
 }
-class Re {
+class Ye {
   constructor(e, t, { onIncomingRequest: s, debug: n = !1 } = {}) {
-    this.peerNodeId = e, this.dc = t, this._nextRequestId = 0, this._pending = /* @__PURE__ */ new Map(), this._reassembler = new Pe(), this._onIncomingRequest = s || null, this._log = n ? (...r) => console.log("[vagalun-p2p][transport]", e, ...r) : () => {
-    }, this.dc.binaryType = "arraybuffer", this.dc.onmessage = (r) => this._onMessage(r);
+    this.peerNodeId = e, this.dc = t, this._nextRequestId = 0, this._pending = /* @__PURE__ */ new Map(), this._reassembler = new Qe(), this._onIncomingRequest = s || null, this._log = n ? (...i) => console.log("[vagalun-p2p][transport]", e, ...i) : () => {
+    }, this.dc.binaryType = "arraybuffer", this.dc.onmessage = (i) => this._onMessage(i);
   }
   get open() {
     return this.dc && this.dc.readyState === "open";
@@ -234,50 +433,50 @@ class Re {
     const t = e.data && e.data.byteLength;
     let s;
     try {
-      s = Ae(e.data);
-    } catch (r) {
-      this._log("FALHA AO DECODIFICAR chunk recebido (", t, "bytes ) — provável descompasso de protocolo com o peer:", r && r.message);
+      s = We(e.data);
+    } catch (i) {
+      this._log("FALHA AO DECODIFICAR chunk recebido (", t, "bytes ) — provável descompasso de protocolo com o peer:", i && i.message);
       return;
     }
-    this._log("chunk recebido —", t, "bytes — type:", s.type === D ? "RESPONSE" : "REQUEST", "requestId:", s.requestId, `chunk ${s.chunkIndex + 1}/${s.totalChunks}`);
+    this._log("chunk recebido —", t, "bytes — type:", s.type === H ? "RESPONSE" : "REQUEST", "requestId:", s.requestId, `chunk ${s.chunkIndex + 1}/${s.totalChunks}`);
     let n;
     try {
       n = this._reassembler.accept(s);
-    } catch (r) {
-      this._log("falha remontando frame — requestId", s.requestId, ":", r && r.message);
+    } catch (i) {
+      this._log("falha remontando frame — requestId", s.requestId, ":", i && i.message);
       return;
     }
     if (n)
-      if (this._log("frame remontado — type:", n.type === D ? "RESPONSE" : "REQUEST", "requestId:", n.requestId, "header:", n.header, "payload bytes:", n.payload ? n.payload.byteLength : 0), n.type === D) {
-        const r = this._pending.get(n.requestId);
-        if (!r) {
+      if (this._log("frame remontado — type:", n.type === H ? "RESPONSE" : "REQUEST", "requestId:", n.requestId, "header:", n.header, "payload bytes:", n.payload ? n.payload.byteLength : 0), n.type === H) {
+        const i = this._pending.get(n.requestId);
+        if (!i) {
           this._log("resposta chegou pro requestId", n.requestId, "mas não tem ninguém esperando esse id (já deu timeout antes, ou requestId não bate)");
           return;
         }
-        clearTimeout(r.timer), this._pending.delete(n.requestId), r.resolve(n);
+        clearTimeout(i.timer), this._pending.delete(n.requestId), i.resolve(n);
       } else this._onIncomingRequest && this._handleIncomingRequest(n);
   }
   async _handleIncomingRequest(e) {
     let t, s = null;
     try {
-      const a = await this._onIncomingRequest(e.header, e.payload);
-      t = a && a.header || { ok: !1 }, s = a && a.payload || null;
-    } catch (a) {
-      t = { ok: !1, error: String(a && a.message || a) };
+      const o = await this._onIncomingRequest(e.header, e.payload);
+      t = o && o.header || { ok: !1 }, s = o && o.payload || null;
+    } catch (o) {
+      t = { ok: !1, error: String(o && o.message || o) };
     }
-    const n = re(D, e.requestId, t, s);
-    await oe(this.dc, n, this._log) || this._log("resposta pro requestId", e.requestId, "NÃO foi entregue por completo — peer deve ter perdido a conexão no meio do envio");
+    const n = de(H, e.requestId, t, s);
+    await fe(this.dc, n, this._log) || this._log("resposta pro requestId", e.requestId, "NÃO foi entregue por completo — peer deve ter perdido a conexão no meio do envio");
   }
-  _sendAndAwait(e, t, s = Le) {
+  _sendAndAwait(e, t, s = Je) {
     if (!this.open)
       return this._log("_sendAndAwait chamado mas data channel não está open (readyState:", this.dc && this.dc.readyState, ") — nem tenta mandar"), Promise.resolve(null);
-    const n = ++this._nextRequestId, r = re(we, n, e, t);
-    return this._log("mandando request", n, "—", e, `(${r.length} chunk(s))`), new Promise((a) => {
-      const c = setTimeout(() => {
-        this._log("TIMEOUT esperando resposta do request", n, `(${s}ms) — peer nunca respondeu esse requestId específico`), this._pending.delete(n), a(null);
+    const n = ++this._nextRequestId, i = de(qe, n, e, t);
+    return this._log("mandando request", n, "—", e, `(${i.length} chunk(s))`), new Promise((o) => {
+      const a = setTimeout(() => {
+        this._log("TIMEOUT esperando resposta do request", n, `(${s}ms) — peer nunca respondeu esse requestId específico`), this._pending.delete(n), o(null);
       }, s);
-      this._pending.set(n, { resolve: a, timer: c }), oe(this.dc, r, this._log).then((o) => {
-        o || (this._log("falha mandando chunks do request", n, "— desiste sem esperar timeout"), clearTimeout(c), this._pending.delete(n), a(null));
+      this._pending.set(n, { resolve: o, timer: a }), fe(this.dc, i, this._log).then((l) => {
+        l || (this._log("falha mandando chunks do request", n, "— desiste sem esperar timeout"), clearTimeout(a), this._pending.delete(n), o(null));
       });
     });
   }
@@ -306,12 +505,12 @@ class Re {
     }
   }
 }
-class Ue {
-  constructor(e, { onTransportReady: t, onTransportClosed: s, onIncomingRequest: n, iceServers: r, debug: a = !1 } = {}) {
+class Ze {
+  constructor(e, { onTransportReady: t, onTransportClosed: s, onIncomingRequest: n, iceServers: i, debug: o = !1 } = {}) {
     this.signaling = e, this.onTransportReady = t || (() => {
     }), this.onTransportClosed = s || (() => {
-    }), this.onIncomingRequest = n || null, this.iceServers = r || xe(), this.sessions = /* @__PURE__ */ new Map(), this.debug = a, this._log = a ? (...c) => console.log("[vagalun-p2p][rtc]", ...c) : () => {
-    }, a && !r && this._log('AVISO: usando só STUN (defaultIceServers), sem TURN. Se o peer estiver atrás de NAT simétrico/CGNAT, a conexão pode nunca fechar — isso aparece como iceConnectionState preso em "checking" ou indo direto pra "failed" abaixo.'), this.signaling.onSignal = (c, o) => this.handleSignal(c, o);
+    }), this.onIncomingRequest = n || null, this.iceServers = i || Ke(), this.sessions = /* @__PURE__ */ new Map(), this.debug = o, this._log = o ? (...a) => console.log("[vagalun-p2p][rtc]", ...a) : () => {
+    }, o && !i && this._log('AVISO: usando só STUN (defaultIceServers), sem TURN. Se o peer estiver atrás de NAT simétrico/CGNAT, a conexão pode nunca fechar — isso aparece como iceConnectionState preso em "checking" ou indo direto pra "failed" abaixo.'), this.signaling.onSignal = (a, l) => this.handleSignal(a, l);
   }
   handleSignal(e, t) {
     switch (t && t.kind) {
@@ -330,10 +529,10 @@ class Ue {
     if (this.sessions.has(e)) return;
     this._log("connectToPeer", e, "— criando offer");
     const t = this._newSession(e, !0), s = t.pc, n = s.createDataChannel("shard", { ordered: !0 });
-    this._wireDataChannel(e, t, n), s.createOffer().then((r) => s.setLocalDescription(r).then(() => r)).then((r) => {
-      this._log("offer criada e setada localmente pra", e, "— enviando via signaling"), this.signaling.sendSignal(e, { kind: "offer", sdp: r.sdp });
-    }).catch((r) => {
-      this._log("createOffer/setLocalDescription falhou pra", e, ":", r && r.message), this._teardown(e);
+    this._wireDataChannel(e, t, n), s.createOffer().then((i) => s.setLocalDescription(i).then(() => i)).then((i) => {
+      this._log("offer criada e setada localmente pra", e, "— enviando via signaling"), this.signaling.sendSignal(e, { kind: "offer", sdp: i.sdp });
+    }).catch((i) => {
+      this._log("createOffer/setLocalDescription falhou pra", e, ":", i && i.message), this._teardown(e);
     });
   }
   _newSession(e, t) {
@@ -345,19 +544,19 @@ class Ue {
       remoteDescSet: !1,
       isInitiator: t
     };
-    return this.sessions.set(e, n), s.onicecandidate = (r) => {
-      if (!r.candidate) {
+    return this.sessions.set(e, n), s.onicecandidate = (i) => {
+      if (!i.candidate) {
         this._log("ICE gathering completo pra", e);
         return;
       }
-      this._log("candidato ICE local pra", e, "— type:", r.candidate.type, "protocol:", r.candidate.protocol), this.signaling.sendSignal(e, {
+      this._log("candidato ICE local pra", e, "— type:", i.candidate.type, "protocol:", i.candidate.protocol), this.signaling.sendSignal(e, {
         kind: "ice",
-        candidate: r.candidate.candidate,
-        sdpMid: r.candidate.sdpMid,
-        sdpMLineIndex: r.candidate.sdpMLineIndex
+        candidate: i.candidate.candidate,
+        sdpMid: i.candidate.sdpMid,
+        sdpMLineIndex: i.candidate.sdpMLineIndex
       });
-    }, s.ondatachannel = (r) => {
-      this._log("data channel recebido do peer", e), this._wireDataChannel(e, n, r.channel);
+    }, s.ondatachannel = (i) => {
+      this._log("data channel recebido do peer", e), this._wireDataChannel(e, n, i.channel);
     }, s.oniceconnectionstatechange = () => {
       this._log("iceConnectionState com", e, "→", s.iceConnectionState), (s.iceConnectionState === "failed" || s.iceConnectionState === "closed") && (this._log("ICE falhou/fechou com", e, '— se ficou "checking" antes de "failed", é sinal clássico de faltar TURN pra esse par de NATs.'), this._teardown(e));
     }, n;
@@ -369,10 +568,10 @@ class Ue {
     const n = s.pc;
     try {
       await n.setRemoteDescription({ type: "offer", sdp: t }), s.remoteDescSet = !0, await this._flushPendingCandidates(n, s);
-      const r = await n.createAnswer();
-      await n.setLocalDescription(r), this._log("answer criada pra", e, "— enviando via signaling"), this.signaling.sendSignal(e, { kind: "answer", sdp: r.sdp });
-    } catch (r) {
-      this._log("falha processando offer de", e, ":", r && r.message), this._teardown(e);
+      const i = await n.createAnswer();
+      await n.setLocalDescription(i), this._log("answer criada pra", e, "— enviando via signaling"), this.signaling.sendSignal(e, { kind: "answer", sdp: i.sdp });
+    } catch (i) {
+      this._log("falha processando offer de", e, ":", i && i.message), this._teardown(e);
     }
   }
   async _onAnswerReceived(e, t) {
@@ -396,7 +595,7 @@ class Ue {
     if (s.remoteDescSet)
       try {
         await s.pc.addIceCandidate(n);
-      } catch (r) {
+      } catch (i) {
       }
     else
       s.pendingRemoteCandidates.push(n);
@@ -406,13 +605,13 @@ class Ue {
     for (const n of s)
       try {
         await e.addIceCandidate(n);
-      } catch (r) {
+      } catch (i) {
       }
   }
   _wireDataChannel(e, t, s) {
     t.dataChannel = s, s.binaryType = "arraybuffer", s.onopen = () => {
       if (this._log("data channel ABERTO com", e, "— pronto pra pedir shards"), !t.transport) {
-        const n = new Re(e, s, { onIncomingRequest: this.onIncomingRequest, debug: this.debug });
+        const n = new Ye(e, s, { onIncomingRequest: this.onIncomingRequest, debug: this.debug });
         t.transport = n, this.onTransportReady(e, n);
       }
     }, s.onclose = () => {
@@ -442,37 +641,62 @@ class Ue {
     Array.from(this.sessions.keys()).forEach((e) => this._teardown(e));
   }
 }
-function $e() {
+function et() {
   return `viewer-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
 }
-function Be() {
-  return !0;
+function tt() {
+  try {
+    if (typeof location != "undefined" && new URLSearchParams(location.search).get("vglDebug") === "1") return !0;
+  } catch (r) {
+  }
+  try {
+    if (typeof localStorage != "undefined" && localStorage.getItem("vgl:debug") === "1") return !0;
+  } catch (r) {
+  }
+  return !1;
 }
-class ce {
-  constructor({ nodeId: e, signalingUrl: t = ue, debug: s = Be(), iceServers: n } = {}) {
-    this.nodeId = e || $e(), this.debug = s, this.peers = /* @__PURE__ */ new Set(), this.transports = /* @__PURE__ */ new Map(), this._connectPromise = null, this._log = s ? (...r) => console.log("[vagalun-p2p]", ...r) : () => {
-    }, s && this._log("instância criada — nodeId:", this.nodeId, "signalingUrl:", t), this.signaling = new ve({ selfNodeId: this.nodeId, url: t, debug: s }), this.rtc = new Ue(this.signaling, {
+class pe {
+  constructor({ nodeId: e, signalingUrl: t = Be, debug: s = tt(), iceServers: n } = {}) {
+    this.nodeId = e || et(), this.debug = s, this.peers = /* @__PURE__ */ new Set(), this._known = /* @__PURE__ */ new Set(), this._lazy = !1, this._wanted = /* @__PURE__ */ new Set(), this.transports = /* @__PURE__ */ new Map(), this._connectPromise = null, this._log = s ? (...i) => console.log("[vagalun-p2p]", ...i) : () => {
+    }, s && this._log("instância criada — nodeId:", this.nodeId, "signalingUrl:", t), this.signaling = new Ne({ selfNodeId: this.nodeId, url: t, debug: s }), this.rtc = new Ze(this.signaling, {
       debug: s,
       iceServers: n,
       // undefined = usa defaultIceServers() (só STUN); passe TURN aqui quando tiver
-      onTransportReady: (r, a) => {
-        this.transports.set(r, a), this._log("transport pronto com", r, "— total de peers com canal aberto:", this.transports.size);
+      onTransportReady: (i, o) => {
+        this.transports.set(i, o), this._log("transport pronto com", i, "— total de peers com canal aberto:", this.transports.size);
       },
-      onTransportClosed: (r) => {
-        this.transports.delete(r), this._log("transport fechado com", r);
+      onTransportClosed: (i) => {
+        this.transports.delete(i), this._log("transport fechado com", i);
       }
-    }), this.signaling.onPeerList = (r) => {
-      this._log("peers conhecidos:", r), r.forEach((a) => this._addPeer(a));
-    }, this.signaling.onPeerJoined = (r) => this._addPeer(r), this.signaling.onPeerLeft = (r) => {
-      this.peers.delete(r), this.rtc.disconnect(r);
-    }, this.signaling.onError = (r, a) => {
-      this._log("erro do signaling:", r, a);
-    }, this.signaling.onStateChange = (r) => {
-      this._log(r ? "conectado ao signaling" : "desconectado do signaling");
+    }), this.signaling.onPeerList = (i) => {
+      this._log("peers conhecidos:", i), i.forEach((o) => this._addPeer(o));
+    }, this.signaling.onPeerJoined = (i) => this._addPeer(i), this.signaling.onPeerLeft = (i) => {
+      this.peers.delete(i), this._known.delete(i), this.rtc.disconnect(i);
+    }, this.signaling.onError = (i, o) => {
+      this._log("erro do signaling:", i, o);
+    }, this.signaling.onStateChange = (i) => {
+      this._log(i ? "conectado ao signaling" : "desconectado do signaling");
     };
   }
   _addPeer(e) {
-    e === this.nodeId || this.peers.has(e) || (this.peers.add(e), this._log("discou pro peer", e, "(via signaling)"), this.rtc.connectToPeer(e));
+    e !== this.nodeId && (this._known.add(e), !(this._lazy && !this._wanted.has(e)) && this._dial(e));
+  }
+  _dial(e) {
+    this.peers.has(e) || (this.peers.add(e), this._log("discou pro peer", e, "(via signaling)"), this.rtc.connectToPeer(e));
+  }
+  /**
+   * Passa a discar só os `max` primeiros da lista (os mais perto, na ordem do bilhete
+   * /p2p) em vez de TODOS que o signaling listar. Os demais ficam sob demanda
+   * (ensurePeer), quando o fallback precisar deles.
+   * @param {string[]} peerIds relayNodeId dos candidates, do mais perto ao mais longe
+   */
+  setPreferredPeers(e, { max: t = 3 } = {}) {
+    this._lazy = !0;
+    for (const s of e.slice(0, t)) this.ensurePeer(s);
+  }
+  /** Garante que estamos discando esse peer (se o signaling já o conhece, disca agora; senão, quando ele entrar). */
+  ensurePeer(e) {
+    this._wanted.add(e), this._known.has(e) && this._dial(e);
   }
   /** Garante que o signaling está conectado. Idempotente. */
   connect() {
@@ -491,21 +715,42 @@ class ce {
    * @param {{ timeoutMs?: number, waitForPeersMs?: number }} [opts]
    * @returns {Promise<Uint8Array|null>}
    */
-  async fetchShard(e, { timeoutMs: t = 12e3, waitForPeersMs: s = 4e3 } = {}) {
+  async fetchShard(e, { timeoutMs: t = 12e3, waitForPeersMs: s = 4e3, peerId: n = null } = {}) {
+    if (n) {
+      await this.connect(), this.ensurePeer(n);
+      const a = await this._waitForPeer(n, s);
+      if (!a)
+        return this._log("fetchShard() —", e, "→ sem canal aberto com", n, "(offline ou ICE não fechou)"), null;
+      const l = await me([a.getShard(e)], t);
+      return this._log("fetchShard() fim —", e, "via", n, l ? `sucesso, ${l.byteLength} bytes` : "sem resposta"), l;
+    }
     this._log("fetchShard() início —", e, `(espera até ${s}ms por peer, timeout total ${t}ms)`), await this.connect(), this._log("signaling conectado?", this.signaling.connected, "— peers conhecidos até agora:", this.peers.size), await this._waitForAnyPeer(s);
-    const n = Array.from(this.transports.values()).filter((a) => a.open);
-    if (this._log("candidatos com data channel aberto:", n.length, "de", this.transports.size, "sessões WebRTC totais e", this.peers.size, "peers conhecidos pelo signaling"), !n.length)
+    const i = Array.from(this.transports.values()).filter((a) => a.open);
+    if (this._log("candidatos com data channel aberto:", i.length, "de", this.transports.size, "sessões WebRTC totais e", this.peers.size, "peers conhecidos pelo signaling"), !i.length)
       return this.peers.size === 0 ? this._log("DIAGNÓSTICO: signaling não retornou nenhum peer pra", e, "— ou não tem ninguém com esse fileId anunciado, ou o signaling em si não conectou (confere connected acima).") : this._log("DIAGNÓSTICO: signaling achou", this.peers.size, "peer(s), mas o WebRTC nunca abriu data channel com nenhum — provável falha de ICE (NAT/sem TURN). Confere oniceconnectionstatechange nos logs acima."), null;
-    const r = await Oe(
-      n.map((a) => a.getShard(e)),
+    const o = await me(
+      i.map((a) => a.getShard(e)),
       t
     );
-    return this._log("fetchShard() fim —", e, r ? `sucesso, ${r.byteLength} bytes` : "nenhum candidato respondeu com o shard (peer conectado mas não tinha esse fileId, ou deu timeout)"), r;
+    return this._log("fetchShard() fim —", e, o ? `sucesso, ${o.byteLength} bytes` : "nenhum candidato respondeu com o shard (peer conectado mas não tinha esse fileId, ou deu timeout)"), o;
+  }
+  /** Espera o data channel com UM peer abrir (até maxWaitMs). Resolve o transport ou null. */
+  _waitForPeer(e, t) {
+    const s = () => {
+      const i = this.transports.get(e);
+      return i && i.open ? i : null;
+    }, n = s();
+    return n ? Promise.resolve(n) : new Promise((i) => {
+      const o = Date.now(), a = setInterval(() => {
+        const l = s();
+        (l || Date.now() - o > t) && (clearInterval(a), i(l));
+      }, 100);
+    });
   }
   _waitForAnyPeer(e) {
     return Array.from(this.transports.values()).some((t) => t.open) ? Promise.resolve() : new Promise((t) => {
       const s = Date.now(), n = setInterval(() => {
-        (Array.from(this.transports.values()).some((a) => a.open) || Date.now() - s > e) && (clearInterval(n), t());
+        (Array.from(this.transports.values()).some((o) => o.open) || Date.now() - s > e) && (clearInterval(n), t());
       }, 150);
     });
   }
@@ -513,122 +758,298 @@ class ce {
     this.rtc.disconnectAll(), this.signaling.disconnect(), this._connectPromise = null;
   }
 }
-async function Oe(i, e) {
+async function me(r, e) {
   return new Promise((t) => {
-    let s = i.length, n = !1;
-    const r = setTimeout(() => {
+    let s = r.length, n = !1;
+    const i = setTimeout(() => {
       n || (n = !0, t(null));
     }, e);
-    i.forEach((a) => {
-      a.then((c) => {
-        s -= 1, !n && c ? (n = !0, clearTimeout(r), t(c)) : !n && s === 0 && (n = !0, clearTimeout(r), t(null));
+    r.forEach((o) => {
+      o.then((a) => {
+        s -= 1, !n && a ? (n = !0, clearTimeout(i), t(a)) : !n && s === 0 && (n = !0, clearTimeout(i), t(null));
       }).catch(() => {
-        s -= 1, !n && s === 0 && (n = !0, clearTimeout(r), t(null));
+        s -= 1, !n && s === 0 && (n = !0, clearTimeout(i), t(null));
       });
     });
   });
 }
-function qe(i, e = "video/mp4") {
-  const t = new Blob([i], { type: e });
+function st(r, e = "video/mp4") {
+  const t = new Blob([r], { type: e });
   return URL.createObjectURL(t);
 }
-function fe(i, e, t) {
-  return `${i}_b${e}_s${t}`;
+const nt = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+function it(r) {
+  let e = 0;
+  for (; e < r.length && r[e] === 0; ) e++;
+  const t = [];
+  for (let s = e; s < r.length; s++) {
+    let n = r[s];
+    for (let i = 0; i < t.length; i++)
+      n += t[i] << 8, t[i] = n % 58, n = n / 58 | 0;
+    for (; n > 0; )
+      t.push(n % 58), n = n / 58 | 0;
+  }
+  return "1".repeat(e) + t.reverse().map((s) => nt[s]).join("");
 }
-function U(i) {
-  const e = atob(i), t = new Uint8Array(e.length);
+const rt = (r, e, t, s) => `vagalun-receipt:v1
+${r}
+${e}
+${t}
+${s}`;
+let z = null;
+function ot() {
+  return z || (z = (async () => {
+    try {
+      const r = typeof crypto != "undefined" && crypto.subtle;
+      if (!r) return null;
+      const e = await r.generateKey({ name: "Ed25519" }, !1, ["sign", "verify"]), t = new Uint8Array(await r.exportKey("raw", e.publicKey));
+      return t.length !== 32 ? null : {
+        vk: it(t),
+        async sign(s) {
+          const n = new Uint8Array(await r.sign({ name: "Ed25519" }, e.privateKey, new TextEncoder().encode(s)));
+          let i = "";
+          for (const o of n) i += String.fromCharCode(o);
+          return btoa(i);
+        }
+      };
+    } catch (r) {
+      return null;
+    }
+  })(), z);
+}
+class at {
+  constructor(e, t) {
+    this.signer = t, this.ticket = e.receiptTicket || null, this.url = e._receiptsUrl || null, this.fileId = e.fileId, this.ticketId = null;
+    try {
+      this.ticket && (this.ticketId = JSON.parse(atob(this.ticket.split(".")[0].replace(/-/g, "+").replace(/_/g, "/"))).id);
+    } catch (s) {
+    }
+    this.cum = {}, this.signed = {}, this.sent = {}, this._timer = null, this._lastSend = 0;
+  }
+  get enabled() {
+    return !!(this.signer && this.ticket && this.ticketId && this.url);
+  }
+  add(e, t) {
+    !this.enabled || !t || (this.cum[t] = (this.cum[t] || 0) + e, this._timer || (this._timer = setTimeout(() => {
+      this._timer = null, this._presign().then(() => {
+        Date.now() - this._lastSend > 3e4 && this.send();
+      });
+    }, 1500)));
+  }
+  async _presign() {
+    var e;
+    for (const [t, s] of Object.entries(this.cum))
+      if (!((((e = this.signed[t]) == null ? void 0 : e.bytes) || 0) >= s))
+        try {
+          this.signed[t] = { bytes: s, sig: await this.signer.sign(rt(this.ticketId, this.fileId, t, s)) };
+        } catch (n) {
+        }
+  }
+  /** Síncrono de propósito: no pagehide só dá tempo de sendBeacon com o que JÁ está assinado (≤ ~1,5 s defasado). */
+  send() {
+    if (!this.enabled) return;
+    const e = [];
+    for (const [s, n] of Object.entries(this.signed)) n.bytes > (this.sent[s] || 0) && e.push({ node: s, bytes: n.bytes, sig: n.sig });
+    if (!e.length) {
+      this._presign().catch(() => {
+      });
+      return;
+    }
+    const t = JSON.stringify({ ticket: this.ticket, receipts: e });
+    try {
+      const s = new Blob([t], { type: "text/plain" });
+      typeof navigator != "undefined" && navigator.sendBeacon && navigator.sendBeacon(this.url, s) || fetch(this.url, { method: "POST", body: t, headers: { "Content-Type": "text/plain" }, keepalive: !0, mode: "cors" }).catch(() => {
+      });
+      for (const n of e) this.sent[n.node] = n.bytes;
+      this._lastSend = Date.now();
+    } catch (s) {
+    }
+    this._presign().catch(() => {
+    });
+  }
+}
+function ge(r, e, t) {
+  return `${r}_b${e}_s${t}`;
+}
+function B(r) {
+  const e = atob(r), t = new Uint8Array(e.length);
   for (let s = 0; s < e.length; s++) t[s] = e.charCodeAt(s);
   return t;
 }
-function pe(i) {
+function be(r) {
   if (!crypto.subtle)
     throw new Error("crypto.subtle indisponível — página precisa estar em HTTPS (ou localhost) pra descriptografar via Web Crypto");
-  if (i.length !== 32)
-    throw new Error(`fileKeyB64 do manifesto tem ${i.length} bytes decodificados, esperado 32 (AES-256) — manifesto corrompido ou vazio`);
-  return crypto.subtle.importKey("raw", i, { name: "AES-GCM" }, !1, ["decrypt"]);
+  if (r.length !== 32)
+    throw new Error(`fileKeyB64 do manifesto tem ${r.length} bytes decodificados, esperado 32 (AES-256) — manifesto corrompido ou vazio`);
+  return crypto.subtle.importKey("raw", r, { name: "AES-GCM" }, !1, ["decrypt"]);
 }
-async function me(i, e, t, s) {
+async function Se(r, e, t, s) {
   const n = new Uint8Array(e.length + s.length);
   n.set(e, 0), n.set(s, e.length);
-  const r = await crypto.subtle.decrypt(
+  const i = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv: t, tagLength: 128 },
-    i,
+    r,
     n
   );
-  return new Uint8Array(r);
+  return new Uint8Array(i);
 }
-async function Ne(i) {
-  const e = await fetch(i, { cache: "no-store" });
-  if (!e.ok) {
-    let s = "";
+async function Ee(r) {
+  const e = await ot();
+  let t = r;
+  if (e)
     try {
-      s = (await e.json()).error || "";
-    } catch (n) {
+      const i = new URL(r, typeof location != "undefined" ? location.href : void 0);
+      i.searchParams.set("vk", e.vk), t = i.href;
+    } catch (i) {
     }
-    throw new Error(`manifesto /p2p/ respondeu ${e.status}${s ? " — " + s : ""}`);
+  const s = await fetch(t, { cache: "no-store" });
+  if (!s.ok) {
+    let i = "";
+    try {
+      i = (await s.json()).error || "";
+    } catch (o) {
+    }
+    throw new Error(`manifesto /p2p/ respondeu ${s.status}${i ? " — " + i : ""}`);
   }
-  const t = await e.json();
-  if (!t.ok) throw new Error(t.error || "manifesto /p2p/ retornou ok:false");
-  if (!t.blocks || !t.blocks.length) throw new Error("manifesto sem blocks");
-  if (!t.candidates || !t.candidates.length)
+  const n = await s.json();
+  if (!n.ok) throw new Error(n.error || "manifesto /p2p/ retornou ok:false");
+  if (!n.blocks || !n.blocks.length) throw new Error("manifesto sem blocks");
+  if (!n.candidates || !n.candidates.length)
     throw new Error("manifesto sem candidatos relay — nenhum peer alcançável via WebRTC pra esse arquivo agora");
-  return t;
+  n._signer = e;
+  try {
+    n.receiptsUrl && (n._receiptsUrl = new URL(n.receiptsUrl, new URL(t, typeof location != "undefined" ? location.href : void 0)).href);
+  } catch (i) {
+  }
+  try {
+    const i = new URL(r, typeof location != "undefined" ? location.href : void 0);
+    if (n.metricsUrl) {
+      const o = new URL(n.metricsUrl, i), a = i.searchParams.get("geo");
+      a && o.searchParams.set("geo", a), n._metricsUrl = o.href;
+    }
+  } catch (i) {
+  }
+  return n;
 }
-async function Fe(i, e, t = {}) {
+function Te(r, e, { maxDial: t = 3, onLog: s = () => {
+} } = {}) {
+  const n = e.candidates;
+  s("candidatos (mais perto primeiro):", n.map(
+    (i) => `${i.relayNodeId}${i.edge ? " [borda]" : ""}${i.region ? " " + i.region : ""}${i.distanceKm != null ? " " + i.distanceKm + "km" : ""}${i.online === !1 ? " [offline]" : ""}`
+  ).join(" | ")), typeof r.setPreferredPeers == "function" && r.setPreferredPeers(n.filter((i) => i.online !== !1).map((i) => i.relayNodeId), { max: t });
+}
+const _e = (r, e, t) => {
+  try {
+    r && typeof r.addEventListener == "function" && r.addEventListener(e, t);
+  } catch (s) {
+  }
+}, ye = (r, e, t) => {
+  try {
+    r && typeof r.removeEventListener == "function" && r.removeEventListener(e, t);
+  } catch (s) {
+  }
+};
+class Le {
+  constructor(e) {
+    this.url = e._metricsUrl || null, this.fileId = e.fileId, this.bytes = 0, this.blocks = 0, this.edgeBlocks = 0, this.nodes = {}, this.t0 = Date.now(), this._sent = !1, this.receipts = new at(e, e._signer || null);
+  }
+  add(e, t) {
+    t && t.relayNodeId && this.receipts.add(e, t.relayNodeId), this.bytes += e, this.blocks += 1, t && t.edge && (this.edgeBlocks += 1), t && t.relayNodeId && (this.nodes[t.relayNodeId] = (this.nodes[t.relayNodeId] || 0) + 1);
+  }
+  flush() {
+    try {
+      this.receipts.send();
+    } catch (t) {
+    }
+    if (!this.url || this.blocks === 0) return;
+    const e = JSON.stringify({
+      fileId: this.fileId,
+      bytes: this.bytes,
+      blocks: this.blocks,
+      edgeBlocks: this.edgeBlocks,
+      ms: Date.now() - this.t0,
+      nodes: this.nodes
+    });
+    try {
+      const t = new Blob([e], { type: "text/plain" });
+      typeof navigator != "undefined" && navigator.sendBeacon && navigator.sendBeacon(this.url, t) || fetch(this.url, { method: "POST", body: e, headers: { "Content-Type": "text/plain" }, keepalive: !0, mode: "cors" }).catch(() => {
+      });
+    } catch (t) {
+    }
+    this.bytes = 0, this.blocks = 0, this.edgeBlocks = 0, this.nodes = {}, this.t0 = Date.now();
+  }
+}
+async function Ie(r, e, t, s, { timeoutMs: n, firstWaitMs: i, gotOne: o, onLog: a }) {
+  for (let c = 0; c < s.length; c++) {
+    const h = s[c], m = ge(e, t.blockIndex, h.shardIndex);
+    let d = o ? 500 : c === 0 ? i : Math.min(i, 2e3);
+    h.online === !1 && (d = Math.min(d, 500)), a("bloco", t.blockIndex, "— tentando", m, "via", h.relayNodeId);
+    const _ = await r.fetchShard(m, { timeoutMs: n, waitForPeersMs: d, peerId: h.relayNodeId });
+    if (_) return { bytes: _, cand: h };
+  }
+  const l = /* @__PURE__ */ new Set();
+  for (const c of s) {
+    if (l.has(c.shardIndex)) continue;
+    l.add(c.shardIndex);
+    const h = ge(e, t.blockIndex, c.shardIndex);
+    a("bloco", t.blockIndex, "— último recurso: qualquer peer com canal aberto,", h);
+    const m = await r.fetchShard(h, { timeoutMs: n, waitForPeersMs: 500 });
+    if (m) return { bytes: m, cand: { ...c, relayNodeId: null, edge: !1 } };
+  }
+  return null;
+}
+async function Pe(r, e, t = {}) {
   const {
     onProgress: s = () => {
     },
     onLog: n = () => {
     },
-    perBlockTimeoutMs: r = 15e3,
-    waitForPeersMs: a = 4e3
+    perBlockTimeoutMs: i = 15e3,
+    waitForPeersMs: o = 4e3
   } = t;
   if (!e.fileKeyB64)
     throw new Error("manifesto sem fileKeyB64 — arquivo não publicado com chave pra acesso via gateway/P2P");
-  const c = await pe(U(e.fileKeyB64)), o = e.blocks.slice().sort((h, p) => h.blockIndex - p.blockIndex), l = o.length, d = new Array(l);
+  const a = await be(B(e.fileKeyB64)), l = e.blocks.slice().sort((f, y) => f.blockIndex - y.blockIndex), c = l.length, h = new Array(c);
   let m = 0;
-  for (const h of o) {
-    let p = null, v = null, k = null;
-    for (const _ of e.candidates) {
-      const b = fe(e.fileId, h.blockIndex, _.shardIndex);
-      n("bloco", h.blockIndex, "de", l, "— tentando", b, "via", _.relayNodeId);
-      const S = await i.fetchShard(b, {
-        timeoutMs: r,
-        // só espera peer "aparecer" no signaling no 1º bloco — dos demais
-        // em diante a sessão WebRTC já deve estar de pé.
-        waitForPeersMs: m === 0 ? a : 500
-      });
-      if (S) {
-        p = S.subarray(0, h.plainLength), v = _.shardIndex, k = _.relayNodeId;
-        break;
-      }
-    }
-    if (!p)
-      throw new Error(
-        `bloco ${h.blockIndex}/${l}: nenhum candidato respondeu (tentados: ${e.candidates.map((_) => _.relayNodeId).join(", ")})`
+  Te(r, e, { onLog: n });
+  const d = new Le(e);
+  for (const f of l) {
+    let y = null, b = null, w = null;
+    const v = await Ie(r, e.fileId, f, e.candidates, {
+      timeoutMs: i,
+      // só espera peer "aparecer" no signaling no 1º bloco — dos demais
+      // em diante a sessão WebRTC já deve estar de pé.
+      firstWaitMs: o,
+      gotOne: m > 0,
+      onLog: n
+    });
+    if (v && (y = v.bytes.subarray(0, f.plainLength), b = v.cand.shardIndex, w = v.cand.relayNodeId, d.add(v.bytes.byteLength, v.cand), t.onServed && t.onServed({ ...v.cand, block: f.blockIndex })), !y)
+      throw d.flush(), new Error(
+        `bloco ${f.blockIndex}/${c}: nenhum candidato respondeu (tentados: ${e.candidates.map((E) => E.relayNodeId).join(", ")})`
       );
-    n("bloco", h.blockIndex, "— recebido de", k, `shardIndex ${v} (${p.length} bytes cifrados), descriptografando...`);
+    n("bloco", f.blockIndex, "— recebido de", w, `shardIndex ${b} (${y.length} bytes cifrados), descriptografando...`);
     try {
-      d[h.blockIndex] = await me(
-        c,
-        p,
-        U(h.iv),
-        U(h.authTag)
+      h[f.blockIndex] = await Se(
+        a,
+        y,
+        B(f.iv),
+        B(f.authTag)
       );
-    } catch (_) {
-      throw new Error(`bloco ${h.blockIndex}/${l}: falha ao descriptografar (chave/iv/authTag não batem com o shard recebido) — ${_ && _.message}`);
+    } catch (E) {
+      throw new Error(`bloco ${f.blockIndex}/${c}: falha ao descriptografar (chave/iv/authTag não batem com o shard recebido) — ${E && E.message}`);
     }
-    m += 1, s(m, l);
+    m += 1, s(m, c);
   }
-  let f = 0;
-  for (const h of d) f += h.length;
-  const y = new Uint8Array(f);
-  let u = 0;
-  for (const h of d)
-    y.set(h, u), u += h.length;
-  return y;
+  d.flush();
+  let _ = 0;
+  for (const f of h) _ += f.length;
+  const u = new Uint8Array(_);
+  let p = 0;
+  for (const f of h)
+    u.set(f, p), p += f.length;
+  return u;
 }
-class De {
+class lt {
   /**
    * @param {import('./p2pSource.js').P2PManager} p2p
    * @param {object} manifest - retorno de fetchP2PManifest()
@@ -643,15 +1064,18 @@ class De {
    * }} [opts]
    */
   constructor(e, t, s = {}) {
-    var n, r, a, c, o;
+    var n, i, o, a, l;
     this.p2p = e, this.manifest = t, this.onLog = s.onLog || (() => {
     }), this.onBlock = s.onBlock || (() => {
-    }), this.perBlockTimeoutMs = (n = s.perBlockTimeoutMs) != null ? n : 15e3, this.waitForPeersMs = (r = s.waitForPeersMs) != null ? r : 4e3, this.maxAttempts = (a = s.maxAttempts) != null ? a : 3, this.prefetchBlocks = (c = s.prefetchBlocks) != null ? c : 3, this.cacheBlocks = (o = s.cacheBlocks) != null ? o : this.prefetchBlocks + 6, this._cache = /* @__PURE__ */ new Map(), this._candidates = t.candidates.slice(), this._gotOne = !1, this._destroyed = !1, this.fetched = 0;
+    }), this.perBlockTimeoutMs = (n = s.perBlockTimeoutMs) != null ? n : 15e3, this.waitForPeersMs = (i = s.waitForPeersMs) != null ? i : 4e3, this.maxAttempts = (o = s.maxAttempts) != null ? o : 3, this.prefetchBlocks = (a = s.prefetchBlocks) != null ? a : 3, this.cacheBlocks = (l = s.cacheBlocks) != null ? l : this.prefetchBlocks + 6, this._cache = /* @__PURE__ */ new Map(), this._candidates = t.candidates.slice(), this.onServed = s.onServed || (() => {
+    }), this._lastServedNode = null, this.reporter = new Le(t), Te(e, t, { onLog: this.onLog }), this._onHide = () => this.reporter.flush(), this._onVis = () => {
+      document.visibilityState === "hidden" && this._onHide();
+    }, _e(typeof document != "undefined" ? document : null, "visibilitychange", this._onVis), _e(typeof window != "undefined" ? window : null, "pagehide", this._onHide), this._gotOne = !1, this._destroyed = !1, this.fetched = 0;
   }
   async init() {
     if (!this.manifest.fileKeyB64)
       throw new Error("manifesto sem fileKeyB64 — arquivo não publicado com chave pra acesso via gateway/P2P");
-    this.cryptoKey = await pe(U(this.manifest.fileKeyB64)), this.blocks = this.manifest.blocks.slice().sort((e, t) => e.blockIndex - t.blockIndex), this.offsets = new Array(this.blocks.length + 1), this.offsets[0] = 0;
+    this.cryptoKey = await be(B(this.manifest.fileKeyB64)), this.blocks = this.manifest.blocks.slice().sort((e, t) => e.blockIndex - t.blockIndex), this.offsets = new Array(this.blocks.length + 1), this.offsets[0] = 0;
     for (let e = 0; e < this.blocks.length; e++) {
       if (this.blocks[e].blockIndex !== e)
         throw new Error(`manifesto com blocos não contíguos (esperado blockIndex ${e}, veio ${this.blocks[e].blockIndex})`);
@@ -671,18 +1095,18 @@ class De {
   /** Lê [start, end) do arquivo decifrado (busca só os blocos necessários). */
   async read(e, t) {
     if (t = Math.min(t, this.total), e < 0 || e >= t) return new Uint8Array(0);
-    const s = this.blockAt(e), n = this.blockAt(t - 1), r = [];
-    for (let l = s; l <= n; l++) r.push(this._get(l));
+    const s = this.blockAt(e), n = this.blockAt(t - 1), i = [];
+    for (let c = s; c <= n; c++) i.push(this._get(c));
     this.prefetch(n + 1);
-    const a = await Promise.all(r);
-    if (s === n) return a[0].subarray(e - this.offsets[s], t - this.offsets[s]);
-    const c = new Uint8Array(t - e);
-    let o = 0;
-    for (let l = 0; l < a.length; l++) {
-      const d = s + l, m = Math.max(e, this.offsets[d]) - this.offsets[d], f = Math.min(t, this.offsets[d + 1]) - this.offsets[d];
-      c.set(a[l].subarray(m, f), o), o += f - m;
+    const o = await Promise.all(i);
+    if (s === n) return o[0].subarray(e - this.offsets[s], t - this.offsets[s]);
+    const a = new Uint8Array(t - e);
+    let l = 0;
+    for (let c = 0; c < o.length; c++) {
+      const h = s + c, m = Math.max(e, this.offsets[h]) - this.offsets[h], d = Math.min(t, this.offsets[h + 1]) - this.offsets[h];
+      a.set(o[c].subarray(m, d), l), l += d - m;
     }
-    return c;
+    return a;
   }
   /** Dispara (sem esperar) a busca dos próximos blocos a partir de `pos`. */
   prefetch(e) {
@@ -703,27 +1127,33 @@ class De {
   async _fetchBlock(e) {
     const t = this.blocks[e], s = this.blocks.length;
     let n = null;
-    for (let r = 0; r < this.maxAttempts; r++) {
-      for (const a of this._candidates.slice()) {
-        if (this._destroyed) throw new Error("leitor P2P destruído");
-        const c = fe(this.manifest.fileId, t.blockIndex, a.shardIndex), o = await this.p2p.fetchShard(c, {
-          timeoutMs: this.perBlockTimeoutMs,
-          waitForPeersMs: this._gotOne ? 500 : this.waitForPeersMs
-        });
-        if (o)
-          try {
-            const l = await me(
-              this.cryptoKey,
-              o.subarray(0, t.plainLength),
-              U(t.iv),
-              U(t.authTag)
-            );
-            return this._gotOne = !0, this._candidates = [a, ...this._candidates.filter((d) => d !== a)], this.fetched += 1, this.onBlock(this.fetched, s), l;
-          } catch (l) {
-            n = l, this.onLog("bloco", e, "falha ao descriptografar via", a.relayNodeId, l && l.message);
+    for (let i = 0; i < this.maxAttempts; i++) {
+      if (this._destroyed) throw new Error("leitor P2P destruído");
+      const o = await Ie(this.p2p, this.manifest.fileId, t, this._candidates, {
+        timeoutMs: this.perBlockTimeoutMs,
+        firstWaitMs: this.waitForPeersMs,
+        gotOne: this._gotOne,
+        onLog: this.onLog
+      });
+      if (o) {
+        const a = o.cand;
+        try {
+          const l = await Se(
+            this.cryptoKey,
+            o.bytes.subarray(0, t.plainLength),
+            B(t.iv),
+            B(t.authTag)
+          );
+          if (this._gotOne = !0, a.relayNodeId) {
+            const c = this._candidates.find((h) => h.relayNodeId === a.relayNodeId && h.shardIndex === a.shardIndex);
+            c && (this._candidates = [c, ...this._candidates.filter((h) => h !== c)]);
           }
+          return this.reporter.add(o.bytes.byteLength, a), a.relayNodeId !== this._lastServedNode && (this._lastServedNode = a.relayNodeId, this.onServed({ ...a, block: e })), this.fetched += 1, this.onBlock(this.fetched, s), l;
+        } catch (l) {
+          n = l, this.onLog("bloco", e, "falha ao descriptografar via", a.relayNodeId, l && l.message);
+        }
       }
-      await new Promise((a) => setTimeout(a, 300 * (r + 1)));
+      await new Promise((a) => setTimeout(a, 300 * (i + 1)));
     }
     throw new Error(
       `bloco ${e}/${s}: nenhum candidato respondeu após ${this.maxAttempts} tentativas` + (n ? ` (último erro: ${n.message})` : "")
@@ -731,85 +1161,90 @@ class De {
   }
   destroy() {
     this._destroyed = !0, this._cache.clear();
+    try {
+      this.reporter.flush();
+    } catch (e) {
+    }
+    ye(typeof window != "undefined" ? window : null, "pagehide", this._onHide), ye(typeof document != "undefined" ? document : null, "visibilitychange", this._onVis);
   }
 }
-const He = (i, e) => i[e], ze = (i, e) => i[e] << 8 | i[e + 1], T = (i, e) => (i[e] << 24 | i[e + 1] << 16 | i[e + 2] << 8 | i[e + 3]) >>> 0, X = (i, e) => T(i, e) * 4294967296 + T(i, e + 4), Y = (i, e) => String.fromCharCode(i[e], i[e + 1], i[e + 2], i[e + 3]), ge = (i) => i.toString(16).padStart(2, "0").toUpperCase(), H = (i) => i.toString(16).padStart(2, "0");
-function B(i, e = 0, t = i.length) {
+const ct = (r, e) => r[e], ht = (r, e) => r[e] << 8 | r[e + 1], T = (r, e) => (r[e] << 24 | r[e + 1] << 16 | r[e + 2] << 8 | r[e + 3]) >>> 0, Z = (r, e) => T(r, e) * 4294967296 + T(r, e + 4), se = (r, e) => String.fromCharCode(r[e], r[e + 1], r[e + 2], r[e + 3]), xe = (r) => r.toString(16).padStart(2, "0").toUpperCase(), V = (r) => r.toString(16).padStart(2, "0");
+function O(r, e = 0, t = r.length) {
   if (e + 8 > t) return null;
-  let s = T(i, e);
-  const n = Y(i, e + 4);
-  let r = 8;
+  let s = T(r, e);
+  const n = se(r, e + 4);
+  let i = 8;
   if (s === 1) {
     if (e + 16 > t) return null;
-    s = X(i, e + 8), r = 16;
+    s = Z(r, e + 8), i = 16;
   } else s === 0 && (s = null);
-  return { type: n, size: s, hdr: r };
+  return { type: n, size: s, hdr: i };
 }
-function* J(i, e = 0, t = i.length) {
+function* ee(r, e = 0, t = r.length) {
   let s = e;
   for (; s + 8 <= t; ) {
-    const n = B(i, s, t);
+    const n = O(r, s, t);
     if (!n) return;
-    const r = n.size === null ? t - s : n.size;
-    if (r < n.hdr || s + r > t) return;
-    yield { type: n.type, start: s, end: s + r, payload: s + n.hdr }, s += r;
+    const i = n.size === null ? t - s : n.size;
+    if (i < n.hdr || s + i > t) return;
+    yield { type: n.type, start: s, end: s + i, payload: s + n.hdr }, s += i;
   }
 }
-function R(i, e, t) {
-  for (const s of J(i, e.payload, e.end)) if (s.type === t) return s;
+function U(r, e, t) {
+  for (const s of ee(r, e.payload, e.end)) if (s.type === t) return s;
   return null;
 }
-function Ve(i, e, ...t) {
+function dt(r, e, ...t) {
   let s = e;
   for (const n of t) {
     if (!s) return null;
-    s = R(i, s, n);
+    s = U(r, s, n);
   }
   return s;
 }
-function O(i, e, t, s) {
+function N(r, e, t, s) {
   for (let n = e; n + 4 <= t; n++)
-    if (i[n] === s.charCodeAt(0) && i[n + 1] === s.charCodeAt(1) && i[n + 2] === s.charCodeAt(2) && i[n + 3] === s.charCodeAt(3))
+    if (r[n] === s.charCodeAt(0) && r[n + 1] === s.charCodeAt(1) && r[n + 2] === s.charCodeAt(2) && r[n + 3] === s.charCodeAt(3))
       return n;
   return -1;
 }
-function We(i, e, t) {
-  const s = O(i, e, t, "avcC");
+function ut(r, e, t) {
+  const s = N(r, e, t, "avcC");
   if (s < 0) return null;
   const n = s + 4;
-  return `avc1.${H(i[n + 1])}${H(i[n + 2])}${H(i[n + 3])}`;
+  return `avc1.${V(r[n + 1])}${V(r[n + 2])}${V(r[n + 3])}`;
 }
-function je(i) {
+function ft(r) {
   let e = 0;
   for (let t = 0; t < 32; t++)
-    e = e << 1 | i >>> t & 1;
+    e = e << 1 | r >>> t & 1;
   return e >>> 0;
 }
-function Qe(i, e, t, s) {
-  const n = O(i, e, t, "hvcC");
+function pt(r, e, t, s) {
+  const n = N(r, e, t, "hvcC");
   if (n < 0) return null;
-  const r = n + 4, a = i[r + 1] >> 6, c = i[r + 1] >> 5 & 1, o = i[r + 1] & 31, l = je(T(i, r + 2)).toString(16).toUpperCase(), d = i[r + 12], m = [];
-  for (let u = 0; u < 6; u++) m.push(i[r + 6 + u]);
+  const i = n + 4, o = r[i + 1] >> 6, a = r[i + 1] >> 5 & 1, l = r[i + 1] & 31, c = ft(T(r, i + 2)).toString(16).toUpperCase(), h = r[i + 12], m = [];
+  for (let u = 0; u < 6; u++) m.push(r[i + 6 + u]);
   for (; m.length && m[m.length - 1] === 0; ) m.pop();
-  const f = ["", "A", "B", "C"][a], y = m.length ? "." + m.map(ge).join(".") : "";
-  return `${s}.${f}${o}.${l}.${c ? "H" : "L"}${d}${y}`;
+  const d = ["", "A", "B", "C"][o], _ = m.length ? "." + m.map(xe).join(".") : "";
+  return `${s}.${d}${l}.${c}.${a ? "H" : "L"}${h}${_}`;
 }
-function Ke(i, e, t) {
-  const s = O(i, e, t, "av1C");
+function mt(r, e, t) {
+  const s = N(r, e, t, "av1C");
   if (s < 0) return null;
-  const n = s + 4, r = i[n + 1] >> 5, a = i[n + 1] & 31, c = i[n + 2] >> 7 & 1, o = i[n + 2] >> 6 & 1, d = i[n + 2] >> 5 & 1 ? 12 : o ? 10 : 8;
-  return `av01.${r}.${String(a).padStart(2, "0")}${c ? "H" : "M"}.${String(d).padStart(2, "0")}`;
+  const n = s + 4, i = r[n + 1] >> 5, o = r[n + 1] & 31, a = r[n + 2] >> 7 & 1, l = r[n + 2] >> 6 & 1, h = r[n + 2] >> 5 & 1 ? 12 : l ? 10 : 8;
+  return `av01.${i}.${String(o).padStart(2, "0")}${a ? "H" : "M"}.${String(h).padStart(2, "0")}`;
 }
-function Ge(i, e, t) {
-  const s = O(i, e, t, "vpcC");
+function gt(r, e, t) {
+  const s = N(r, e, t, "vpcC");
   if (s < 0) return null;
-  const n = s + 4 + 4, r = i[n], a = i[n + 1], c = i[n + 2] >> 4;
-  return `vp09.${String(r).padStart(2, "0")}.${String(a).padStart(2, "0")}.${String(c).padStart(2, "0")}`;
+  const n = s + 4 + 4, i = r[n], o = r[n + 1], a = r[n + 2] >> 4;
+  return `vp09.${String(i).padStart(2, "0")}.${String(o).padStart(2, "0")}.${String(a).padStart(2, "0")}`;
 }
-function G(i, e) {
+function Y(r, e) {
   let t = 0, s = 0;
   for (; s < 4; s++) {
-    const n = i[e + s];
+    const n = r[e + s];
     if (t = t << 7 | n & 127, !(n & 128)) {
       s++;
       break;
@@ -817,35 +1252,35 @@ function G(i, e) {
   }
   return { len: t, n: s };
 }
-function Xe(i, e, t) {
-  const s = O(i, e, t, "esds");
+function _t(r, e, t) {
+  const s = N(r, e, t, "esds");
   if (s < 0) return "mp4a.40.2";
   let n = s + 4 + 4;
-  const r = t;
-  if (i[n] !== 3) return "mp4a.40.2";
-  let a = G(i, n + 1);
-  if (n += 1 + a.n + 3, i[n] !== 4) return "mp4a.40.2";
-  a = G(i, n + 1), n += 1 + a.n;
-  const c = i[n];
-  if (n += 13, c === 107 || c === 105) return `mp4a.${ge(c)}`;
-  let o = 2;
-  return n < r && i[n] === 5 && (a = G(i, n + 1), o = i[n + 1 + a.n] >> 3, o === 31 && (o = 32 + ((i[n + 1 + a.n] & 7) << 3 | i[n + 2 + a.n] >> 5))), `mp4a.${H(c)}.${o}`;
+  const i = t;
+  if (r[n] !== 3) return "mp4a.40.2";
+  let o = Y(r, n + 1);
+  if (n += 1 + o.n + 3, r[n] !== 4) return "mp4a.40.2";
+  o = Y(r, n + 1), n += 1 + o.n;
+  const a = r[n];
+  if (n += 13, a === 107 || a === 105) return `mp4a.${xe(a)}`;
+  let l = 2;
+  return n < i && r[n] === 5 && (o = Y(r, n + 1), l = r[n + 1 + o.n] >> 3, l === 31 && (l = 32 + ((r[n + 1 + o.n] & 7) << 3 | r[n + 2 + o.n] >> 5))), `mp4a.${V(a)}.${l}`;
 }
-function Je(i, e) {
+function yt(r, e) {
   const t = e.type, s = e.payload, n = e.end;
   switch (t) {
     case "avc1":
     case "avc3":
-      return We(i, s, n);
+      return ut(r, s, n);
     case "hvc1":
     case "hev1":
-      return Qe(i, s, n, t);
+      return pt(r, s, n, t);
     case "av01":
-      return Ke(i, s, n);
+      return mt(r, s, n);
     case "vp09":
-      return Ge(i, s, n);
+      return gt(r, s, n);
     case "mp4a":
-      return Xe(i, s, n);
+      return _t(r, s, n);
     case "Opus":
       return "opus";
     case "fLaC":
@@ -858,61 +1293,61 @@ function Je(i, e) {
       return null;
   }
 }
-function Ye(i) {
-  const e = B(i, 0);
+function wt(r) {
+  const e = O(r, 0);
   if (!e || e.type !== "moov") throw new Error("não é uma box moov");
-  const t = { payload: e.hdr, end: e.size === null ? i.length : e.size }, s = [];
-  for (const n of J(i, t.payload, t.end)) {
+  const t = { payload: e.hdr, end: e.size === null ? r.length : e.size }, s = [];
+  for (const n of ee(r, t.payload, t.end)) {
     if (n.type !== "trak") continue;
-    const r = R(i, n, "tkhd"), a = R(i, n, "mdia");
-    if (!r || !a) continue;
-    const c = i[r.payload], o = T(i, r.payload + (c === 1 ? 20 : 12)), l = R(i, a, "mdhd"), d = R(i, a, "hdlr"), m = l ? i[l.payload] : 0, f = l ? T(i, l.payload + (m === 1 ? 20 : 12)) : 1, y = d ? Y(i, d.payload + 8) : "", u = Ve(i, a, "minf", "stbl", "stsd");
-    let h = null, p = null;
+    const i = U(r, n, "tkhd"), o = U(r, n, "mdia");
+    if (!i || !o) continue;
+    const a = r[i.payload], l = T(r, i.payload + (a === 1 ? 20 : 12)), c = U(r, o, "mdhd"), h = U(r, o, "hdlr"), m = c ? r[c.payload] : 0, d = c ? T(r, c.payload + (m === 1 ? 20 : 12)) : 1, _ = h ? se(r, h.payload + 8) : "", u = dt(r, o, "minf", "stbl", "stsd");
+    let p = null, f = null;
     if (u)
-      for (const v of J(i, u.payload + 8, u.end)) {
-        p = v.type, h = Je(i, v);
+      for (const y of ee(r, u.payload + 8, u.end)) {
+        f = y.type, p = yt(r, y);
         break;
       }
-    s.push({ id: o, timescale: f, handler: y, codec: h, entry: p });
+    s.push({ id: l, timescale: d, handler: _, codec: p, entry: f });
   }
-  return { hasMvex: !!R(i, t, "mvex"), tracks: s };
+  return { hasMvex: !!U(r, t, "mvex"), tracks: s };
 }
-function Ze(i, e) {
-  const t = B(i, 0);
+function vt(r, e) {
+  const t = O(r, 0);
   if (!t || t.type !== "sidx") throw new Error("não é uma box sidx");
   let s = t.hdr;
-  const n = He(i, s);
+  const n = ct(r, s);
   s += 4;
-  const r = T(i, s);
+  const i = T(r, s);
   s += 4;
-  const a = T(i, s);
+  const o = T(r, s);
   s += 4;
-  let c, o;
-  n === 0 ? (c = T(i, s), s += 4, o = T(i, s), s += 4) : (c = X(i, s), s += 8, o = X(i, s), s += 8), s += 2;
-  const l = ze(i, s);
+  let a, l;
+  n === 0 ? (a = T(r, s), s += 4, l = T(r, s), s += 4) : (a = Z(r, s), s += 8, l = Z(r, s), s += 8), s += 2;
+  const c = ht(r, s);
   s += 2;
-  const d = [];
+  const h = [];
   let m = !1;
-  for (let h = 0; h < l; h++) {
-    const p = T(i, s), v = p >>> 31, k = p & 2147483647, _ = T(i, s + 4), b = T(i, s + 8) >>> 31;
-    v === 1 && (m = !0), d.push({ size: k, dur: _, sap: b }), s += 12;
+  for (let p = 0; p < c; p++) {
+    const f = T(r, s), y = f >>> 31, b = f & 2147483647, w = T(r, s + 4), v = T(r, s + 8) >>> 31;
+    y === 1 && (m = !0), h.push({ size: b, dur: w, sap: v }), s += 12;
   }
-  let f = e + o, y = c;
-  const u = d.map((h) => {
-    const p = { start: f, end: f + h.size, t: y / a, dur: h.dur / a, sap: !!h.sap };
-    return f += h.size, y += h.dur, p;
+  let d = e + l, _ = a;
+  const u = h.map((p) => {
+    const f = { start: d, end: d + p.size, t: _ / o, dur: p.dur / o, sap: !!p.sap };
+    return d += p.size, _ += p.dur, f;
   });
-  return { referenceId: r, timescale: a, hierarchical: m, units: u, duration: y / a };
+  return { referenceId: i, timescale: o, hierarchical: m, units: u, duration: _ / o };
 }
-function et(i) {
-  if (i.length < 16) return 0;
-  const e = i.length;
-  return Y(i, e - 12) !== "mfro" ? 0 : T(i, e - 4);
+function kt(r) {
+  if (r.length < 16) return 0;
+  const e = r.length;
+  return se(r, e - 12) !== "mfro" ? 0 : T(r, e - 4);
 }
-function tt(...i) {
-  const e = i.reduce((n, r) => n + r.length, 0), t = new Uint8Array(e);
+function bt(...r) {
+  const e = r.reduce((n, i) => n + i.length, 0), t = new Uint8Array(e);
   let s = 0;
-  for (const n of i)
+  for (const n of r)
     t.set(n, s), s += n.length;
   return t;
 }
@@ -922,8 +1357,8 @@ class P extends Error {
     super(e), this.name = "MseUnsupportedError", this.code = t;
   }
 }
-const st = 32 * 1024 * 1024, nt = 0.3;
-class z {
+const St = 32 * 1024 * 1024, Et = 0.3;
+class W {
   /**
    * @param {{
    *   p2p: import('./p2pSource.js').P2PManager,
@@ -941,9 +1376,10 @@ class z {
     this.manifest = e.manifest, this.onEvent = e.onEvent || (() => {
     }), this.onFatal = e.onFatal || (() => {
     }), this.onLog = e.onLog || (() => {
-    }), this.aheadTargetS = (t = e.aheadTargetS) != null ? t : 60, this.backBufferS = (s = e.backBufferS) != null ? s : 30, this.reader = e.reader || new De(e.p2p, e.manifest, {
+    }), this.aheadTargetS = (t = e.aheadTargetS) != null ? t : 60, this.backBufferS = (s = e.backBufferS) != null ? s : 30, this.reader = e.reader || new lt(e.p2p, e.manifest, {
       onLog: this.onLog,
-      onBlock: (n, r) => this.onEvent("p2p:block", { done: n, total: r }),
+      onBlock: (n, i) => this.onEvent("p2p:block", { done: n, total: i }),
+      onServed: (n) => this.onEvent("p2p:served", n),
       perBlockTimeoutMs: e.perBlockTimeoutMs,
       waitForPeersMs: e.waitForPeersMs,
       prefetchBlocks: e.prefetchBlocks
@@ -958,7 +1394,7 @@ class z {
    * Não mexe no <video>. Lança MseUnsupportedError se não der pra usar MSE.
    */
   async probe() {
-    if (!z.isSupported()) throw new P("MediaSource indisponível neste navegador", "no-mse");
+    if (!W.isSupported()) throw new P("MediaSource indisponível neste navegador", "no-mse");
     await this.reader.init();
     const e = this.reader.total, t = this.reader.prefetchBlocks;
     this.reader.prefetchBlocks = 0;
@@ -969,65 +1405,65 @@ class z {
     }
   }
   async _probe(e) {
-    const t = await this.reader.read(Math.max(0, e - 16), e), s = et(t);
+    const t = await this.reader.read(Math.max(0, e - 16), e), s = kt(t);
     this._mediaEnd = s > 0 && s < e ? e - s : e;
-    let n = 0, r = null, a = null;
-    const c = [];
-    let o = null;
-    for (let f = 0; f < 64 && n < e; f++) {
-      const y = await this.reader.read(n, Math.min(n + 16, e)), u = B(y, 0);
+    let n = 0, i = null, o = null;
+    const a = [];
+    let l = null;
+    for (let d = 0; d < 64 && n < e; d++) {
+      const _ = await this.reader.read(n, Math.min(n + 16, e)), u = O(_, 0);
       if (!u) break;
-      const h = u.size === null ? e - n : u.size;
+      const p = u.size === null ? e - n : u.size;
       if (u.type === "moof" || u.type === "mdat") {
-        o = n;
+        l = n;
         break;
       }
       if (u.type === "ftyp" || u.type === "moov" || u.type === "sidx") {
-        if (h > st) throw new P(`box ${u.type} grande demais (${h} bytes)`, "init");
-        const p = await this.reader.read(n, n + h);
-        u.type === "ftyp" ? r = p : u.type === "moov" ? a = p : c.push({ bytes: p, endAbs: n + h });
+        if (p > St) throw new P(`box ${u.type} grande demais (${p} bytes)`, "init");
+        const f = await this.reader.read(n, n + p);
+        u.type === "ftyp" ? i = f : u.type === "moov" ? o = f : a.push({ bytes: f, endAbs: n + p });
       }
-      if (h <= 0) break;
-      n += h;
+      if (p <= 0) break;
+      n += p;
     }
-    if (!a || o === null)
+    if (!o || l === null)
       throw new P("arquivo sem moov antes dos dados (mp4 não fragmentado / moov no fim)", "not-fragmented");
-    const l = Ye(a);
-    if (!l.hasMvex)
+    const c = wt(o);
+    if (!c.hasMvex)
       throw new P("mp4 não fragmentado (moov sem mvex) — republique com frag_keyframe+empty_moov", "not-fragmented");
-    const d = l.tracks.filter((f) => f.handler === "vide" || f.handler === "soun");
-    if (!d.length) throw new P("nenhuma trilha de áudio/vídeo no moov", "init");
-    const m = d.find((f) => !f.codec);
+    const h = c.tracks.filter((d) => d.handler === "vide" || d.handler === "soun");
+    if (!h.length) throw new P("nenhuma trilha de áudio/vídeo no moov", "init");
+    const m = h.find((d) => !d.codec);
     if (m) throw new P(`codec não reconhecido (entrada "${m.entry}")`, "codec");
-    if (this.mime = `video/mp4; codecs="${d.map((f) => f.codec).join(",")}"`, !window.MediaSource.isTypeSupported(this.mime))
+    if (this.mime = `video/mp4; codecs="${h.map((d) => d.codec).join(",")}"`, !window.MediaSource.isTypeSupported(this.mime))
       throw new P(`navegador não suporta ${this.mime}`, "codec");
-    return this._init = r ? tt(r, a) : a, await this._buildIndex(l, c, o), this._probed = !0, this.onLog("mse probe ok —", this.mode, this.mime, `${this._units.length} unidades`, this.duration ? `${this.duration.toFixed(1)}s` : ""), { mode: this.mode, mime: this.mime, duration: this.duration, units: this._units.length };
+    return this._init = i ? bt(i, o) : o, await this._buildIndex(c, a, l), this._probed = !0, this.onLog("mse probe ok —", this.mode, this.mime, `${this._units.length} unidades`, this.duration ? `${this.duration.toFixed(1)}s` : ""), { mode: this.mode, mime: this.mime, duration: this.duration, units: this._units.length };
   }
   async _buildIndex(e, t, s) {
-    const n = e.tracks.find((o) => o.handler === "vide") || e.tracks[0], r = t.find((o) => o.bytes.length >= 16 && this._sidxRef(o.bytes) === n.id) || t[0];
-    if (r)
+    const n = e.tracks.find((l) => l.handler === "vide") || e.tracks[0], i = t.find((l) => l.bytes.length >= 16 && this._sidxRef(l.bytes) === n.id) || t[0];
+    if (i)
       try {
-        const o = Ze(r.bytes, r.endAbs);
-        if (!o.hierarchical && o.units.length) {
-          const l = o.units[0], d = o.units[o.units.length - 1], m = l.start >= s && d.end <= this._mediaEnd + 1, f = await this.reader.read(l.start, l.start + 8), y = await this.reader.read(d.start, d.start + 8), u = (h) => h.length >= 8 && String.fromCharCode(h[4], h[5], h[6], h[7]) === "moof";
-          if (m && u(f) && u(y)) {
-            this.mode = "indexed", this._units = o.units, this.duration = o.duration, this._tol = Math.min(0.25, Math.max(0.01, o.duration / o.units.length / 4));
+        const l = vt(i.bytes, i.endAbs);
+        if (!l.hierarchical && l.units.length) {
+          const c = l.units[0], h = l.units[l.units.length - 1], m = c.start >= s && h.end <= this._mediaEnd + 1, d = await this.reader.read(c.start, c.start + 8), _ = await this.reader.read(h.start, h.start + 8), u = (p) => p.length >= 8 && String.fromCharCode(p[4], p[5], p[6], p[7]) === "moof";
+          if (m && u(d) && u(_)) {
+            this.mode = "indexed", this._units = l.units, this.duration = l.duration, this._tol = Math.min(0.25, Math.max(0.01, l.duration / l.units.length / 4));
             return;
           }
         }
-      } catch (o) {
-        this.onLog("sidx inválido, caindo pro modo sequencial —", o && o.message);
+      } catch (l) {
+        this.onLog("sidx inválido, caindo pro modo sequencial —", l && l.message);
       }
     this.mode = "sequential";
-    const a = this.reader, c = [];
-    for (let o = a.blockAt(s); o < a.blocks.length; o++) {
-      const l = Math.max(a.offsets[o], s), d = Math.min(a.offsets[o + 1], this._mediaEnd);
-      d > l && c.push({ start: l, end: d, t: 0, dur: 0 });
+    const o = this.reader, a = [];
+    for (let l = o.blockAt(s); l < o.blocks.length; l++) {
+      const c = Math.max(o.offsets[l], s), h = Math.min(o.offsets[l + 1], this._mediaEnd);
+      h > c && a.push({ start: c, end: h, t: 0, dur: 0 });
     }
-    this._units = c, this.duration = Number.isFinite(this.manifest.duration) ? this.manifest.duration : null;
+    this._units = a, this.duration = Number.isFinite(this.manifest.duration) ? this.manifest.duration : null;
   }
   _sidxRef(e) {
-    const s = B(e, 0).hdr + 4;
+    const s = O(e, 0).hdr + 4;
     return (e[s] << 24 | e[s + 1] << 16 | e[s + 2] << 8 | e[s + 3]) >>> 0;
   }
   // ----------------------------------------------------------------- attach
@@ -1038,10 +1474,10 @@ class z {
   async attach(e, { resumeTime: t = 0 } = {}) {
     this._probed || await this.probe(), this._video = e;
     const s = new window.MediaSource();
-    if (this._ms = s, this._url = URL.createObjectURL(s), e.src = this._url, await new Promise((n, r) => {
-      const a = setTimeout(() => r(new Error("MediaSource não abriu (sourceopen)")), 1e4);
+    if (this._ms = s, this._url = URL.createObjectURL(s), e.src = this._url, await new Promise((n, i) => {
+      const o = setTimeout(() => i(new Error("MediaSource não abriu (sourceopen)")), 1e4);
       s.addEventListener("sourceopen", () => {
-        clearTimeout(a), n();
+        clearTimeout(o), n();
       }, { once: !0 });
     }), !this._destroyed) {
       if (this._sb = s.addSourceBuffer(this.mime), this._onSeeking = () => {
@@ -1056,7 +1492,7 @@ class z {
           e.currentTime = t;
         } catch (n) {
         }
-      this._firstAppend = it(), this._run(), await this._firstAppend.promise;
+      this._firstAppend = Tt(), this._run(), await this._firstAppend.promise;
     }
   }
   // -------------------------------------------------------------- main loop
@@ -1079,15 +1515,15 @@ class z {
   _rangeAt(e) {
     const t = this._video.buffered;
     for (let s = 0; s < t.length; s++)
-      if (e >= t.start(s) - nt && e <= t.end(s)) return { start: t.start(s), end: t.end(s) };
+      if (e >= t.start(s) - Et && e <= t.end(s)) return { start: t.start(s), end: t.end(s) };
     return null;
   }
   _unitIndexAtTime(e) {
     const t = this._units;
     let s = 0, n = t.length - 1;
     for (; s < n; ) {
-      const r = s + n + 1 >> 1;
-      t[r].t <= e ? s = r : n = r - 1;
+      const i = s + n + 1 >> 1;
+      t[i].t <= e ? s = i : n = i - 1;
     }
     return s;
   }
@@ -1150,18 +1586,18 @@ class z {
     return new Promise((t, s) => {
       const n = this._sb;
       if (!n || this._destroyed) return s(new Error("stream destruído"));
-      const r = () => {
-        n.removeEventListener("updateend", a), n.removeEventListener("abort", a), n.removeEventListener("error", c);
+      const i = () => {
+        n.removeEventListener("updateend", o), n.removeEventListener("abort", o), n.removeEventListener("error", a);
+      }, o = () => {
+        i(), t();
       }, a = () => {
-        r(), t();
-      }, c = () => {
-        r(), s(new Error("erro no SourceBuffer (dados rejeitados pelo decoder)"));
+        i(), s(new Error("erro no SourceBuffer (dados rejeitados pelo decoder)"));
       };
-      n.addEventListener("updateend", a), n.addEventListener("abort", a), n.addEventListener("error", c);
+      n.addEventListener("updateend", o), n.addEventListener("abort", o), n.addEventListener("error", a);
       try {
         e(n);
-      } catch (o) {
-        r(), s(o);
+      } catch (l) {
+        i(), s(l);
       }
     });
   }
@@ -1182,8 +1618,8 @@ class z {
   async _evictBehind(e = !1) {
     const t = this._sb;
     if (!t || !t.buffered.length) return !1;
-    const n = (this._video.currentTime || 0) - (e ? Math.min(5, this.backBufferS) : this.backBufferS), r = t.buffered.start(0);
-    return n - r < (e ? 1 : 10) ? !1 : (await this._enqueue((a) => a.remove(0, n)), !0);
+    const n = (this._video.currentTime || 0) - (e ? Math.min(5, this.backBufferS) : this.backBufferS), i = t.buffered.start(0);
+    return n - i < (e ? 1 : 10) ? !1 : (await this._enqueue((o) => o.remove(0, n)), !0);
   }
   // -------------------------------------------------------------- lifecycle
   isActive() {
@@ -1201,30 +1637,34 @@ class z {
     this._url && (URL.revokeObjectURL(this._url), this._url = null);
   }
 }
-function it() {
-  let i, e;
+function Tt() {
+  let r, e;
   const t = new Promise((s, n) => {
-    i = s, e = n;
+    r = s, e = n;
   });
   return t.catch(() => {
-  }), { promise: t, resolve: i, reject: e };
+  }), { promise: t, resolve: r, reject: e };
 }
-const rt = 9e3, at = 2, ot = 48 * 1024 * 1024, le = /* @__PURE__ */ new Map();
-function he(i) {
-  const e = i || "__default__";
-  let t = le.get(e);
-  return t || (t = i ? new ce({ signalingUrl: i }) : new ce(), le.set(e, t)), t;
+const Lt = 9e3, It = 2, Pt = 48 * 1024 * 1024, we = /* @__PURE__ */ new Map();
+function te(r) {
+  const e = r || "__default__";
+  let t = we.get(e);
+  return t || (t = r ? new pe({ signalingUrl: r }) : new pe(), we.set(e, t)), t;
 }
-function ct(i, e) {
+function xt(r, e) {
   return e === "p2p";
 }
-function lt(i, e) {
-  return e === "hls" ? !0 : e === "mp4" || e === "progressive" || !i ? !1 : i.split("?")[0].toLowerCase().endsWith(".m3u8") || i.includes("mpegurl") || i.includes("type=application/x-mpegurl");
+function At(r, e) {
+  return e === "hls" ? !0 : e === "mp4" || e === "progressive" || !r ? !1 : r.split("?")[0].toLowerCase().endsWith(".m3u8") || r.includes("mpegurl") || r.includes("type=application/x-mpegurl");
 }
-function ht(i) {
-  return i.canPlayType("application/vnd.apple.mpegurl") !== "";
+function Mt(r) {
+  return r.canPlayType("application/vnd.apple.mpegurl") !== "";
 }
-class dt {
+async function Ct(r, { signalingUrls: e, perBlockTimeoutMs: t = 15e3, waitForPeersMs: s = 6e3, onLog: n } = {}) {
+  const i = typeof r == "string" ? await Ee(r) : r, o = (e && e.length ? e : i.signalingUrls) || [], a = te(o.length ? o[0] : i.signalingUrl);
+  return { bytes: await Pe(a, i, { perBlockTimeoutMs: t, waitForPeersMs: s, onLog: n || a._log }), contentType: i.contentType, fileId: i.fileId };
+}
+class Rt {
   constructor(e, { onEvent: t, onQualityLevels: s } = {}) {
     this.video = e, this.onEvent = t || (() => {
     }), this.onQualityLevels = s || (() => {
@@ -1250,7 +1690,7 @@ class dt {
     }
     this.sourceIndex = e, this._retries = 0;
     const t = this.sources[e];
-    this._teardownHls(), this._teardownMse(), this.onEvent("source:trying", { index: e, src: t.src }), ct(t.src, t.type) ? this._loadP2P(t) : lt(t.src, t.type) ? this._loadHls(t) : this._loadProgressive(t);
+    this._teardownHls(), this._teardownMse(), this.onEvent("source:trying", { index: e, src: t.src }), xt(t.src, t.type) ? this._loadP2P(t) : At(t.src, t.type) ? this._loadHls(t) : this._loadProgressive(t);
   }
   /**
    * Fonte P2P — dois modos, escolhidos pelo formato de `source`:
@@ -1285,10 +1725,10 @@ class dt {
     }
   }
   async _loadP2PLegacyShard(e) {
-    var n, r;
-    const s = await he(e.p2pSignalingUrl).fetchShard(e.src, {
+    var n, i;
+    const s = await te(e.p2pSignalingUrl).fetchShard(e.src, {
       timeoutMs: (n = e.p2pTimeoutMs) != null ? n : 12e3,
-      waitForPeersMs: (r = e.p2pWaitForPeersMs) != null ? r : 4e3
+      waitForPeersMs: (i = e.p2pWaitForPeersMs) != null ? i : 4e3
     });
     if (!(this._destroyed || this.sourceIndex !== this.sources.indexOf(e))) {
       if (!s) throw new Error("nenhum peer respondeu");
@@ -1296,69 +1736,69 @@ class dt {
     }
   }
   async _loadP2PManifest(e) {
-    var a, c, o;
-    const t = await Ne(e.p2pManifestUrl);
+    var o, a, l;
+    const t = await Ee(e.p2pManifestUrl);
     if (this._isStale(e)) return;
-    const s = he(t.signalingUrl || e.p2pSignalingUrl);
-    if (this.onEvent("p2p:manifest", { fileId: t.fileId, blocks: t.blocks.length }), e.p2pStreaming !== !1 && z.isSupported())
+    const s = te(t.signalingUrl || e.p2pSignalingUrl);
+    if (this.onEvent("p2p:manifest", { fileId: t.fileId, blocks: t.blocks.length }), e.p2pStreaming !== !1 && W.isSupported())
       try {
         await this._startP2PStream(e, t, s);
         return;
-      } catch (l) {
-        if (!(l instanceof P)) throw l;
-        this._teardownMse(), console.warn("[vagalun-p2p] streaming MSE indisponível —", l.message), this.onEvent("p2p:stream-unsupported", { reason: l.message, code: l.code });
+      } catch (c) {
+        if (!(c instanceof P)) throw c;
+        this._teardownMse(), console.warn("[vagalun-p2p] streaming MSE indisponível —", c.message), this.onEvent("p2p:stream-unsupported", { reason: c.message, code: c.code });
       }
     if (this._isStale(e)) return;
-    const n = (a = e.p2pBlobMaxBytes) != null ? a : ot;
+    const n = (o = e.p2pBlobMaxBytes) != null ? o : Pt;
     if (t.originalLength > n)
       throw new Error(
         `arquivo de ${(t.originalLength / 1048576).toFixed(0)}MB não é mp4 fragmentado — baixar tudo via P2P travaria o início; usando a próxima fonte (republique o vídeo pra habilitar streaming P2P)`
       );
-    const r = await Fe(s, t, {
-      perBlockTimeoutMs: (c = e.p2pTimeoutMs) != null ? c : 15e3,
-      waitForPeersMs: (o = e.p2pWaitForPeersMs) != null ? o : 4e3,
-      onProgress: (l, d) => this.onEvent("p2p:block", { done: l, total: d }),
+    const i = await Pe(s, t, {
+      perBlockTimeoutMs: (a = e.p2pTimeoutMs) != null ? a : 15e3,
+      waitForPeersMs: (l = e.p2pWaitForPeersMs) != null ? l : 4e3,
+      onProgress: (c, h) => this.onEvent("p2p:block", { done: c, total: h }),
       onLog: s._log
     });
-    this._isStale(e) || this._setP2PBlobSource(e, r, t.contentType);
+    this._isStale(e) || this._setP2PBlobSource(e, i, t.contentType);
   }
   _isStale(e) {
     return this._destroyed || this.sourceIndex !== this.sources.indexOf(e);
   }
   async _startP2PStream(e, t, s) {
-    var r, a;
-    const n = new z({
+    var i, o;
+    const n = new W({
       p2p: s,
       manifest: t,
       onLog: s._log,
       aheadTargetS: e.p2pAheadSeconds,
       backBufferS: e.p2pBackBufferSeconds,
-      perBlockTimeoutMs: (r = e.p2pTimeoutMs) != null ? r : 15e3,
-      waitForPeersMs: (a = e.p2pWaitForPeersMs) != null ? a : 4e3,
+      perBlockTimeoutMs: (i = e.p2pTimeoutMs) != null ? i : 15e3,
+      waitForPeersMs: (o = e.p2pWaitForPeersMs) != null ? o : 4e3,
       prefetchBlocks: e.p2pPrefetchBlocks,
-      onEvent: (c, o) => {
-        this._mse === n && this.onEvent(c, o);
+      onEvent: (a, l) => {
+        this._mse === n && this.onEvent(a, l);
       },
-      onFatal: (c) => {
-        this._mse !== n || this._isStale(e) || (console.error("[vagalun-p2p] stream P2P falhou —", c), this.onEvent("error", { fatal: !1, reason: `p2p stream: ${c && c.message}`, shardKey: e.src }), this._advanceToNextSource());
+      onFatal: (a) => {
+        this._mse !== n || this._isStale(e) || (console.error("[vagalun-p2p] stream P2P falhou —", a), this.onEvent("error", { fatal: !1, reason: `p2p stream: ${a && a.message}`, shardKey: e.src }), this._advanceToNextSource());
       }
     });
     this._mse = n;
     try {
-      const c = await n.probe();
+      const a = await n.probe();
       if (this._isStale(e)) {
         n.destroy();
         return;
       }
-      this.onEvent("p2p:stream", c), await n.attach(this.video, { resumeTime: this._resumeTime });
-    } catch (c) {
-      throw this._mse === n && !(c instanceof P) && (n.destroy(), this._mse = null), c;
+      this.onEvent("p2p:stream", a), await n.attach(this.video, { resumeTime: this._resumeTime });
+    } catch (a) {
+      throw this._mse === n && !(a instanceof P) && (n.destroy(), this._mse = null), a;
     }
     this._isStale(e) || this.onEvent("p2p:ready", { shardKey: e.src, streaming: !0, mode: n.mode });
   }
   _setP2PBlobSource(e, t, s) {
     this._activeObjectUrl && URL.revokeObjectURL(this._activeObjectUrl);
-    const n = qe(t, s || e.mimeType || "video/mp4");
+    const n = st(t, s || e.mimeType || "video/mp4");
     this._activeObjectUrl = n, this.onEvent("p2p:ready", { shardKey: e.src, bytes: t.byteLength }), this._loadProgressive({ ...e, src: n });
   }
   _loadProgressive(e) {
@@ -1375,7 +1815,7 @@ class dt {
     this.video.load();
   }
   async _loadHls(e) {
-    if (ht(this.video)) {
+    if (Mt(this.video)) {
       this._loadProgressive(e);
       return;
     }
@@ -1398,16 +1838,16 @@ class dt {
         enableWorker: !0,
         lowLatencyMode: !1
       }), this.hls.on(t.Events.MANIFEST_PARSED, (s, n) => {
-        const r = (n.levels || []).map((a, c) => ({
-          index: c,
-          height: a.height,
-          bitrate: a.bitrate,
-          label: a.height ? `${a.height}p` : `${Math.round(a.bitrate / 1e3)}kbps`
+        const i = (n.levels || []).map((o, a) => ({
+          index: a,
+          height: o.height,
+          bitrate: o.bitrate,
+          label: o.height ? `${o.height}p` : `${Math.round(o.bitrate / 1e3)}kbps`
         }));
-        if (this.onQualityLevels(r), this._resumeTime > 1)
+        if (this.onQualityLevels(i), this._resumeTime > 1)
           try {
             this.video.currentTime = this._resumeTime;
-          } catch (a) {
+          } catch (o) {
           }
       }), this.hls.on(t.Events.ERROR, (s, n) => {
         if (n.fatal)
@@ -1418,7 +1858,7 @@ class dt {
             case t.ErrorTypes.MEDIA_ERROR:
               try {
                 this.hls.recoverMediaError();
-              } catch (r) {
+              } catch (i) {
                 this._advanceToNextSource();
               }
               break;
@@ -1458,13 +1898,13 @@ class dt {
   }
   _onWaiting() {
     this.video.currentSrc && (this.onEvent("buffering", { state: !0 }), clearTimeout(this._stallTimer), !(this._mse && this._mse.isActive()) && (this._stallTimer = setTimeout(() => {
-      if (this._retries += 1, this._retries > at)
+      if (this._retries += 1, this._retries > It)
         this._advanceToNextSource();
       else {
         const e = this.video.currentTime;
         this._resumeTime = e, this._loadSourceAt(this.sourceIndex);
       }
-    }, rt)));
+    }, Lt)));
   }
   _onPlaying() {
     this.onEvent("buffering", { state: !1 }), clearTimeout(this._stallTimer), this._retries = 0;
@@ -1480,12 +1920,12 @@ class dt {
     this._destroyed = !0, clearTimeout(this._stallTimer), this._teardownHls(), this._teardownMse(), this._activeObjectUrl && (URL.revokeObjectURL(this._activeObjectUrl), this._activeObjectUrl = null), this.video.removeEventListener("waiting", this._onWaiting), this.video.removeEventListener("playing", this._onPlaying), this.video.removeEventListener("error", this._onErrorNative);
   }
 }
-function de(i) {
-  (!isFinite(i) || i < 0) && (i = 0);
-  const e = Math.floor(i / 3600), t = Math.floor(i % 3600 / 60), s = Math.floor(i % 60), n = e > 0 ? String(t).padStart(2, "0") : String(t), r = String(s).padStart(2, "0");
-  return e > 0 ? `${e}:${n}:${r}` : `${n}:${r}`;
+function ve(r) {
+  (!isFinite(r) || r < 0) && (r = 0);
+  const e = Math.floor(r / 3600), t = Math.floor(r % 3600 / 60), s = Math.floor(r % 60), n = e > 0 ? String(t).padStart(2, "0") : String(t), i = String(s).padStart(2, "0");
+  return e > 0 ? `${e}:${n}:${i}` : `${n}:${i}`;
 }
-function L(i) {
+function A(r) {
   return `<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">${{
     play: '<path d="M8 5v14l11-7z"/>',
     pause: '<path d="M6 5h4v14H6zM14 5h4v14h-4z"/>',
@@ -1495,156 +1935,156 @@ function L(i) {
     exitFullscreen: '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
     pip: '<path d="M4 5h16v14H4zM12 12h6v5h-6z" fill="none" stroke="currentColor" stroke-width="2"/>',
     settings: '<path d="M12 8a4 4 0 100 8 4 4 0 000-8zm8.4 4a7.4 7.4 0 01-.1 1.2l2 1.6-2 3.4-2.4-1a7.5 7.5 0 01-2 1.2l-.4 2.6h-4l-.4-2.6a7.5 7.5 0 01-2-1.2l-2.4 1-2-3.4 2-1.6A7.4 7.4 0 013.6 12c0-.4 0-.8.1-1.2l-2-1.6 2-3.4 2.4 1a7.5 7.5 0 012-1.2L8.5 2h4l.4 2.6a7.5 7.5 0 012 1.2l2.4-1 2 3.4-2 1.6c.1.4.1.8.1 1.2z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>'
-  }[i] || ""}</svg>`;
+  }[r] || ""}</svg>`;
 }
-function ut({ root: i, video: e, engine: t, playerId: s }) {
+function Ut({ root: r, video: e, engine: t, playerId: s }) {
   const n = document.createElement("div");
   n.className = "vgl-controls";
-  const r = document.createElement("div");
-  r.className = "vgl-progress", r.setAttribute("role", "slider"), r.setAttribute("aria-label", "Progresso do vídeo"), r.tabIndex = 0;
-  const a = document.createElement("div");
-  a.className = "vgl-progress-buffered";
-  const c = document.createElement("div");
-  c.className = "vgl-progress-played";
+  const i = document.createElement("div");
+  i.className = "vgl-progress", i.setAttribute("role", "slider"), i.setAttribute("aria-label", "Progresso do vídeo"), i.tabIndex = 0;
   const o = document.createElement("div");
-  o.className = "vgl-progress-scrubber", r.append(a, c, o);
+  o.className = "vgl-progress-buffered";
+  const a = document.createElement("div");
+  a.className = "vgl-progress-played";
   const l = document.createElement("div");
-  l.className = "vgl-controls-row";
-  const d = document.createElement("button");
-  d.className = "vgl-btn vgl-play", d.type = "button", d.setAttribute("aria-label", "Reproduzir"), d.innerHTML = L("play");
+  l.className = "vgl-progress-scrubber", i.append(o, a, l);
+  const c = document.createElement("div");
+  c.className = "vgl-controls-row";
+  const h = document.createElement("button");
+  h.className = "vgl-btn vgl-play", h.type = "button", h.setAttribute("aria-label", "Reproduzir"), h.innerHTML = A("play");
   const m = document.createElement("button");
-  m.className = "vgl-btn vgl-volume-btn", m.type = "button", m.setAttribute("aria-label", "Volume"), m.innerHTML = L("volume");
-  const f = document.createElement("input");
-  f.type = "range", f.min = "0", f.max = "1", f.step = "0.05", f.value = "1", f.className = "vgl-volume-slider", f.setAttribute("aria-label", "Nível de volume");
-  const y = document.createElement("div");
-  y.className = "vgl-time", y.textContent = "0:00 / 0:00";
+  m.className = "vgl-btn vgl-volume-btn", m.type = "button", m.setAttribute("aria-label", "Volume"), m.innerHTML = A("volume");
+  const d = document.createElement("input");
+  d.type = "range", d.min = "0", d.max = "1", d.step = "0.05", d.value = "1", d.className = "vgl-volume-slider", d.setAttribute("aria-label", "Nível de volume");
+  const _ = document.createElement("div");
+  _.className = "vgl-time", _.textContent = "0:00 / 0:00";
   const u = document.createElement("div");
   u.className = "vgl-spacer";
-  const h = document.createElement("button");
-  h.className = "vgl-btn vgl-settings-btn", h.type = "button", h.setAttribute("aria-label", "Configurações"), h.innerHTML = L("settings");
-  const p = document.createElement("div");
-  p.className = "vgl-settings-menu", p.hidden = !0;
-  const v = document.createElement("button");
-  v.className = "vgl-btn vgl-pip-btn", v.type = "button", v.setAttribute("aria-label", "Picture-in-picture"), v.innerHTML = L("pip"), document.pictureInPictureEnabled || (v.style.display = "none");
-  const k = document.createElement("button");
-  k.className = "vgl-btn vgl-fs-btn", k.type = "button", k.setAttribute("aria-label", "Tela cheia"), k.innerHTML = L("fullscreen"), l.append(d, m, f, y, u, h, v, k), n.append(r, l, p), i.appendChild(n);
-  const _ = document.createElement("div");
-  _.className = "vgl-spinner", _.hidden = !0, i.appendChild(_);
+  const p = document.createElement("button");
+  p.className = "vgl-btn vgl-settings-btn", p.type = "button", p.setAttribute("aria-label", "Configurações"), p.innerHTML = A("settings");
+  const f = document.createElement("div");
+  f.className = "vgl-settings-menu", f.hidden = !0;
+  const y = document.createElement("button");
+  y.className = "vgl-btn vgl-pip-btn", y.type = "button", y.setAttribute("aria-label", "Picture-in-picture"), y.innerHTML = A("pip"), document.pictureInPictureEnabled || (y.style.display = "none");
   const b = document.createElement("button");
-  b.className = "vgl-big-play", b.type = "button", b.setAttribute("aria-label", "Reproduzir vídeo"), b.innerHTML = '<svg viewBox="0 0 68 48" width="68" height="48"><path d="M66.5 7.7c-.8-2.9-2.6-5.2-5-6C56.9 0 34 0 34 0S11.1 0 6.5 1.7c-2.4.8-4.2 3.1-5 6C0 12.4 0 24 0 24s0 11.6 1.5 16.3c.8 2.9 2.6 5.1 5 6C11.1 48 34 48 34 48s22.9 0 27.5-1.7c2.4-.9 4.2-3.1 5-6C68 35.6 68 24 68 24s0-11.6-1.5-16.3z" fill="rgba(0,0,0,.55)"/><path d="M27 14l19 10-19 10V14z" fill="#fff"/></svg>', i.appendChild(b);
-  const S = document.createElement("div");
-  S.className = "vgl-error", S.hidden = !0, i.appendChild(S);
+  b.className = "vgl-btn vgl-fs-btn", b.type = "button", b.setAttribute("aria-label", "Tela cheia"), b.innerHTML = A("fullscreen"), c.append(h, m, d, _, u, p, y, b), n.append(i, c, f), r.appendChild(n);
+  const w = document.createElement("div");
+  w.className = "vgl-spinner", w.hidden = !0, r.appendChild(w);
+  const v = document.createElement("button");
+  v.className = "vgl-big-play", v.type = "button", v.setAttribute("aria-label", "Reproduzir vídeo"), v.innerHTML = '<svg viewBox="0 0 68 48" width="68" height="48"><path d="M66.5 7.7c-.8-2.9-2.6-5.2-5-6C56.9 0 34 0 34 0S11.1 0 6.5 1.7c-2.4.8-4.2 3.1-5 6C0 12.4 0 24 0 24s0 11.6 1.5 16.3c.8 2.9 2.6 5.1 5 6C11.1 48 34 48 34 48s22.9 0 27.5-1.7c2.4-.9 4.2-3.1 5-6C68 35.6 68 24 68 24s0-11.6-1.5-16.3z" fill="rgba(0,0,0,.55)"/><path d="M27 14l19 10-19 10V14z" fill="#fff"/></svg>', r.appendChild(v);
+  const E = document.createElement("div");
+  E.className = "vgl-error", E.hidden = !0, r.appendChild(E);
   const x = (g) => `vgl:${s || "default"}:${g}`;
-  function V(g) {
-    d.innerHTML = L(g ? "pause" : "play"), d.setAttribute("aria-label", g ? "Pausar" : "Reproduzir"), b.hidden = g;
+  function j(g) {
+    h.innerHTML = A(g ? "pause" : "play"), h.setAttribute("aria-label", g ? "Pausar" : "Reproduzir"), v.hidden = g;
   }
-  function W() {
+  function Q() {
     if (!e.duration) return;
     const g = e.currentTime / e.duration * 100;
-    if (c.style.width = `${g}%`, o.style.left = `${g}%`, y.textContent = `${de(e.currentTime)} / ${de(e.duration)}`, e.buffered.length) {
-      const w = e.buffered.end(e.buffered.length - 1);
-      a.style.width = `${Math.min(100, w / e.duration * 100)}%`;
+    if (a.style.width = `${g}%`, l.style.left = `${g}%`, _.textContent = `${ve(e.currentTime)} / ${ve(e.duration)}`, e.buffered.length) {
+      const k = e.buffered.end(e.buffered.length - 1);
+      o.style.width = `${Math.min(100, k / e.duration * 100)}%`;
     }
   }
-  function Z(g) {
-    const w = r.getBoundingClientRect(), E = Math.min(1, Math.max(0, (g - w.left) / w.width));
-    e.duration && (e.currentTime = E * e.duration);
+  function ne(g) {
+    const k = i.getBoundingClientRect(), S = Math.min(1, Math.max(0, (g - k.left) / k.width));
+    e.duration && (e.currentTime = S * e.duration);
   }
-  let j = !1;
-  r.addEventListener("pointerdown", (g) => {
-    j = !0, Z(g.clientX);
+  let K = !1;
+  i.addEventListener("pointerdown", (g) => {
+    K = !0, ne(g.clientX);
   }), window.addEventListener("pointermove", (g) => {
-    j && Z(g.clientX);
+    K && ne(g.clientX);
   }), window.addEventListener("pointerup", () => {
-    j = !1;
-  }), r.addEventListener("keydown", (g) => {
+    K = !1;
+  }), i.addEventListener("keydown", (g) => {
     g.key === "ArrowRight" && (e.currentTime = Math.min(e.duration || 0, e.currentTime + 5)), g.key === "ArrowLeft" && (e.currentTime = Math.max(0, e.currentTime - 5));
   });
   function q() {
     e.paused ? e.play().catch(() => {
     }) : e.pause();
   }
-  d.addEventListener("click", q), b.addEventListener("click", q), e.addEventListener("click", q), e.addEventListener("play", () => V(!0)), e.addEventListener("pause", () => V(!1)), e.addEventListener("timeupdate", W), e.addEventListener("loadedmetadata", W), e.addEventListener("progress", W);
-  const ee = localStorage.getItem(x("volume"));
-  ee !== null && (e.volume = parseFloat(ee)), localStorage.getItem(x("muted")) === "1" && (e.muted = !0), f.value = String(e.volume);
-  function N() {
-    m.innerHTML = L(e.muted || e.volume === 0 ? "mute" : "volume");
+  h.addEventListener("click", q), v.addEventListener("click", q), e.addEventListener("click", q), e.addEventListener("play", () => j(!0)), e.addEventListener("pause", () => j(!1)), e.addEventListener("timeupdate", Q), e.addEventListener("loadedmetadata", Q), e.addEventListener("progress", Q);
+  const ie = localStorage.getItem(x("volume"));
+  ie !== null && (e.volume = parseFloat(ie)), localStorage.getItem(x("muted")) === "1" && (e.muted = !0), d.value = String(e.volume);
+  function F() {
+    m.innerHTML = A(e.muted || e.volume === 0 ? "mute" : "volume");
   }
-  N(), m.addEventListener("click", () => {
-    e.muted = !e.muted, localStorage.setItem(x("muted"), e.muted ? "1" : "0"), N();
-  }), f.addEventListener("input", () => {
-    e.volume = parseFloat(f.value), e.muted = e.volume === 0, localStorage.setItem(x("volume"), f.value), localStorage.setItem(x("muted"), e.muted ? "1" : "0"), N();
+  F(), m.addEventListener("click", () => {
+    e.muted = !e.muted, localStorage.setItem(x("muted"), e.muted ? "1" : "0"), F();
+  }), d.addEventListener("input", () => {
+    e.volume = parseFloat(d.value), e.muted = e.volume === 0, localStorage.setItem(x("volume"), d.value), localStorage.setItem(x("muted"), e.muted ? "1" : "0"), F();
   }), e.addEventListener("waiting", () => {
-    _.hidden = !1;
+    w.hidden = !1;
   }), e.addEventListener("playing", () => {
-    _.hidden = !0;
+    w.hidden = !0;
   }), e.addEventListener("canplay", () => {
-    _.hidden = !0;
+    w.hidden = !0;
   });
-  let F = [], C = -1;
-  const ye = [0.5, 0.75, 1, 1.25, 1.5, 2];
+  let D = [], C = -1;
+  const Ce = [0.5, 0.75, 1, 1.25, 1.5, 2];
   function $() {
-    if (p.innerHTML = "", F.length > 1) {
-      const w = document.createElement("div");
-      w.className = "vgl-settings-header", w.textContent = "Qualidade", p.appendChild(w);
-      const E = document.createElement("button");
-      E.type = "button", E.className = "vgl-settings-item" + (C === -1 ? " active" : ""), E.textContent = "Automática", E.addEventListener("click", () => {
+    if (f.innerHTML = "", D.length > 1) {
+      const k = document.createElement("div");
+      k.className = "vgl-settings-header", k.textContent = "Qualidade", f.appendChild(k);
+      const S = document.createElement("button");
+      S.type = "button", S.className = "vgl-settings-item" + (C === -1 ? " active" : ""), S.textContent = "Automática", S.addEventListener("click", () => {
         C = -1, t.setQualityLevel(-1), localStorage.setItem(x("quality"), "-1"), $();
-      }), p.appendChild(E), F.slice().sort((A, I) => (I.height || 0) - (A.height || 0)).forEach((A) => {
-        const I = document.createElement("button");
-        I.type = "button", I.className = "vgl-settings-item" + (C === A.index ? " active" : ""), I.textContent = A.label, I.addEventListener("click", () => {
-          C = A.index, t.setQualityLevel(A.index), localStorage.setItem(x("quality"), String(A.index)), $();
-        }), p.appendChild(I);
+      }), f.appendChild(S), D.slice().sort((L, M) => (M.height || 0) - (L.height || 0)).forEach((L) => {
+        const M = document.createElement("button");
+        M.type = "button", M.className = "vgl-settings-item" + (C === L.index ? " active" : ""), M.textContent = L.label, M.addEventListener("click", () => {
+          C = L.index, t.setQualityLevel(L.index), localStorage.setItem(x("quality"), String(L.index)), $();
+        }), f.appendChild(M);
       });
     }
     const g = document.createElement("div");
-    g.className = "vgl-settings-header", g.textContent = "Velocidade", p.appendChild(g), ye.forEach((w) => {
-      const E = document.createElement("button");
-      E.type = "button", E.className = "vgl-settings-item" + (e.playbackRate === w ? " active" : ""), E.textContent = w === 1 ? "Normal" : `${w}x`, E.addEventListener("click", () => {
-        e.playbackRate = w, $();
-      }), p.appendChild(E);
+    g.className = "vgl-settings-header", g.textContent = "Velocidade", f.appendChild(g), Ce.forEach((k) => {
+      const S = document.createElement("button");
+      S.type = "button", S.className = "vgl-settings-item" + (e.playbackRate === k ? " active" : ""), S.textContent = k === 1 ? "Normal" : `${k}x`, S.addEventListener("click", () => {
+        e.playbackRate = k, $();
+      }), f.appendChild(S);
     });
   }
-  $(), h.addEventListener("click", (g) => {
-    g.stopPropagation(), p.hidden = !p.hidden;
+  $(), p.addEventListener("click", (g) => {
+    g.stopPropagation(), f.hidden = !f.hidden;
   }), document.addEventListener("click", () => {
-    p.hidden = !0;
-  }), v.addEventListener("click", async () => {
+    f.hidden = !0;
+  }), y.addEventListener("click", async () => {
     try {
       document.pictureInPictureElement ? await document.exitPictureInPicture() : await e.requestPictureInPicture();
     } catch (g) {
     }
   });
-  function Q() {
-    return document.fullscreenElement === i || document.webkitFullscreenElement === i;
+  function J() {
+    return document.fullscreenElement === r || document.webkitFullscreenElement === r;
   }
-  k.addEventListener("click", async () => {
+  b.addEventListener("click", async () => {
     try {
-      Q() ? document.exitFullscreen ? await document.exitFullscreen() : document.webkitExitFullscreen && document.webkitExitFullscreen() : i.requestFullscreen ? await i.requestFullscreen() : i.webkitRequestFullscreen ? i.webkitRequestFullscreen() : e.webkitEnterFullscreen && e.webkitEnterFullscreen();
+      J() ? document.exitFullscreen ? await document.exitFullscreen() : document.webkitExitFullscreen && document.webkitExitFullscreen() : r.requestFullscreen ? await r.requestFullscreen() : r.webkitRequestFullscreen ? r.webkitRequestFullscreen() : e.webkitEnterFullscreen && e.webkitEnterFullscreen();
     } catch (g) {
     }
   }), document.addEventListener("fullscreenchange", () => {
-    k.innerHTML = L(Q() ? "exitFullscreen" : "fullscreen"), i.classList.toggle("vgl-fullscreen", Q());
+    b.innerHTML = A(J() ? "exitFullscreen" : "fullscreen"), r.classList.toggle("vgl-fullscreen", J());
   });
-  let te = null;
-  function se() {
-    i.classList.remove("vgl-idle"), clearTimeout(te), te = setTimeout(() => {
-      e.paused || i.classList.add("vgl-idle");
+  let re = null;
+  function oe() {
+    r.classList.remove("vgl-idle"), clearTimeout(re), re = setTimeout(() => {
+      e.paused || r.classList.add("vgl-idle");
     }, 2600);
   }
-  return ["mousemove", "pointerdown", "keydown", "touchstart"].forEach((g) => i.addEventListener(g, se)), se(), i.tabIndex = i.tabIndex || 0, i.addEventListener("keydown", (g) => {
-    var w;
-    if (!["INPUT", "BUTTON"].includes((w = document.activeElement) == null ? void 0 : w.tagName))
+  return ["mousemove", "pointerdown", "keydown", "touchstart"].forEach((g) => r.addEventListener(g, oe)), oe(), r.tabIndex = r.tabIndex || 0, r.addEventListener("keydown", (g) => {
+    var k;
+    if (!["INPUT", "BUTTON"].includes((k = document.activeElement) == null ? void 0 : k.tagName))
       switch (g.key) {
         case " ":
         case "k":
           g.preventDefault(), q();
           break;
         case "m":
-          e.muted = !e.muted, N();
+          e.muted = !e.muted, F();
           break;
         case "f":
-          k.click();
+          b.click();
           break;
         case "ArrowRight":
           e.currentTime = Math.min(e.duration || 0, e.currentTime + 5);
@@ -1653,89 +2093,288 @@ function ut({ root: i, video: e, engine: t, playerId: s }) {
           e.currentTime = Math.max(0, e.currentTime - 5);
           break;
         case "ArrowUp":
-          g.preventDefault(), e.volume = Math.min(1, e.volume + 0.1), f.value = String(e.volume);
+          g.preventDefault(), e.volume = Math.min(1, e.volume + 0.1), d.value = String(e.volume);
           break;
         case "ArrowDown":
-          g.preventDefault(), e.volume = Math.max(0, e.volume - 0.1), f.value = String(e.volume);
+          g.preventDefault(), e.volume = Math.max(0, e.volume - 0.1), d.value = String(e.volume);
           break;
       }
   }), {
     setQualityLevels(g) {
-      F = g || [];
-      const w = localStorage.getItem(x("quality"));
-      w !== null && F.some((E) => String(E.index) === w) && (C = parseInt(w, 10), t.setQualityLevel(C)), $();
+      D = g || [];
+      const k = localStorage.getItem(x("quality"));
+      k !== null && D.some((S) => String(S.index) === k) && (C = parseInt(k, 10), t.setQualityLevel(C)), $();
     },
-    showError(g, w) {
-      S.innerHTML = "";
-      const E = document.createElement("p");
-      if (E.textContent = g || "Não foi possível carregar o vídeo.", S.appendChild(E), w) {
-        const A = document.createElement("button");
-        A.type = "button", A.textContent = "Tentar novamente", A.className = "vgl-btn vgl-error-retry", A.addEventListener("click", w), S.appendChild(A);
+    showError(g, k) {
+      E.innerHTML = "";
+      const S = document.createElement("p");
+      if (S.textContent = g || "Não foi possível carregar o vídeo.", E.appendChild(S), k) {
+        const L = document.createElement("button");
+        L.type = "button", L.textContent = "Tentar novamente", L.className = "vgl-btn vgl-error-retry", L.addEventListener("click", k), E.appendChild(L);
       }
-      S.hidden = !1;
+      E.hidden = !1;
     },
     hideError() {
-      S.hidden = !0;
+      E.hidden = !0;
     },
-    setPlayingIcon: V,
-    elements: { wrap: n, playBtn: d, bigPlay: b, spinner: _, errorBox: S, settingsMenu: p }
+    setPlayingIcon: j,
+    elements: { wrap: n, playBtn: h, bigPlay: v, spinner: w, errorBox: E, settingsMenu: f }
   };
 }
-function ft(i) {
-  if (!i) return;
-  const e = i.replace(/\[CACHEBUSTER\]/g, String(Date.now())).replace(/\[TIMESTAMP\]/g, (/* @__PURE__ */ new Date()).toISOString());
-  try {
-    if (navigator.sendBeacon) {
-      navigator.sendBeacon(e);
-      return;
+function Bt(r){if(!r)return;const e=r.replace(/\[CACHEBUSTER\]/g,String(Date.now())).replace(/\[TIMESTAMP\]/g,new Date().toISOString());try{const i=new Image;i.referrerPolicy="no-referrer-when-downgrade";i.src=e;return}catch(t){}try{fetch(e,{method:"GET",mode:"no-cors",keepalive:!0})}catch(t){}}
+function I(r) {
+  (Array.isArray(r) ? r : r ? [r] : []).forEach(Bt);
+}
+// Botão "Denunciar" no menu de configurações do player.
+// Auto-contido (sem imports) de propósito: o MESMO texto desta função é injetado nos bundles já gerados
+// (sever/gateway/vendor/vagalun-player/*) pelo script de patch, então não use nada de fora daqui.
+//
+// O item é (re)colocado no fim do menu por um MutationObserver, porque o controls.js reconstrói o menu inteiro
+// (innerHTML = '') a cada troca de velocidade/qualidade.
+
+function vglAttachReport(player) {
+  const root = player.root;
+  const REASONS = [
+    ['csam', 'Envolve menores / abuso infantil'],
+    ['nonconsensual', 'Sexual sem consentimento ou vazado'],
+    ['violence', 'Violência explícita ou ameaça'],
+    ['copyright', 'Violação de direitos autorais'],
+    ['scam', 'Golpe, spam ou malware'],
+    ['other', 'Outro']
+  ];
+
+  // fileId + de qual servidor ele veio (a denúncia volta pro MESMO gateway que serve o vídeo).
+  function target() {
+    const srcs = (player.options && Array.isArray(player.options.sources)) ? player.options.sources : [];
+    for (const s of srcs) {
+      if (!s) continue;
+      if (s.type === 'p2p' && s.src) return { fileId: String(s.src), base: s.p2pManifestUrl || null };
+      const m = /\/raw\/([^/?#]+)/.exec(String(s.src || ''));
+      if (m) { let id = m[1]; try { id = decodeURIComponent(id); } catch (e) {} return { fileId: id, base: s.src }; }
     }
-  } catch (t) {
+    return null;
   }
+  function reportUrl(t) {
+    try {
+      if (player.options && player.options.reportUrl) return new URL(player.options.reportUrl, location.href).href;
+      return new URL('/report', new URL(t.base || location.href, location.href)).href;
+    } catch (e) { return '/report'; }
+  }
+
+  function close(panel) { if (panel && panel.parentNode) panel.parentNode.removeChild(panel); }
+
+  function open() {
+    const t = target();
+    if (!t || root.querySelector('.vgl-report')) return;
+
+    const panel = document.createElement('div');
+    panel.className = 'vgl-report';
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-label', 'Denunciar vídeo');
+    const card = document.createElement('div');
+    card.className = 'vgl-report-card';
+
+    const h = document.createElement('div');
+    h.className = 'vgl-report-title';
+    h.textContent = 'Denunciar este vídeo';
+    card.appendChild(h);
+
+    const list = document.createElement('div');
+    list.className = 'vgl-report-reasons';
+    let chosen = null;
+    REASONS.forEach((r) => {
+      const label = document.createElement('label');
+      label.className = 'vgl-report-reason';
+      const input = document.createElement('input');
+      input.type = 'radio';
+      input.name = 'vgl-report-reason';
+      input.value = r[0];
+      input.addEventListener('change', () => { chosen = r[0]; send.disabled = false; });
+      const span = document.createElement('span');
+      span.textContent = r[1];
+      label.append(input, span);
+      list.appendChild(label);
+    });
+    card.appendChild(list);
+
+    const note = document.createElement('textarea');
+    note.className = 'vgl-report-note';
+    note.maxLength = 500;
+    note.rows = 2;
+    note.placeholder = 'Detalhes (opcional)';
+    card.appendChild(note);
+
+    const msg = document.createElement('div');
+    msg.className = 'vgl-report-msg';
+    msg.setAttribute('aria-live', 'polite');
+    card.appendChild(msg);
+
+    const actions = document.createElement('div');
+    actions.className = 'vgl-report-actions';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'vgl-report-btn';
+    cancel.textContent = 'Cancelar';
+    const send = document.createElement('button');
+    send.type = 'button';
+    send.className = 'vgl-report-btn vgl-report-send';
+    send.textContent = 'Enviar denúncia';
+    send.disabled = true;
+    actions.append(cancel, send);
+    card.appendChild(actions);
+    panel.appendChild(card);
+
+    // O root escuta teclas globais (espaço/k/m/f): digitar na caixa de texto não pode pausar nem mutar o vídeo.
+    ['keydown', 'keyup', 'keypress', 'click', 'pointerdown', 'dblclick'].forEach((ev) => panel.addEventListener(ev, (e) => e.stopPropagation()));
+    cancel.addEventListener('click', () => close(panel));
+
+    send.addEventListener('click', async () => {
+      if (!chosen) return;
+      send.disabled = true;
+      msg.textContent = 'Enviando…';
+      try {
+        const body = JSON.stringify({
+          fileId: t.fileId,
+          reason: chosen,
+          note: note.value || '',
+          page: location.href,
+          at: Math.floor(player.video.currentTime || 0)
+        });
+        // text/plain = requisição CORS "simples" (sem preflight)
+        const res = await fetch(reportUrl(t), { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body, keepalive: true });
+        if (res.status === 429) throw new Error('Muitas denúncias em pouco tempo. Tente de novo mais tarde.');
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok || j.ok === false) throw new Error(j.error || 'Não foi possível enviar agora.');
+        list.remove(); note.remove(); actions.remove();
+        msg.className += ' vgl-report-ok';
+        msg.textContent = 'Obrigado. Recebemos a denúncia e vamos analisar.';
+        setTimeout(() => close(panel), 2800);
+        if (player._emit) player._emit('report:sent', { fileId: t.fileId, reason: chosen });
+      } catch (e) {
+        msg.textContent = (e && e.message) || 'Não foi possível enviar agora.';
+        send.disabled = false;
+      }
+    });
+
+    root.appendChild(panel);
+    const first = panel.querySelector('input');
+    if (first) first.focus();
+  }
+
+  function ensureItem() {
+    const menu = root.querySelector('.vgl-settings-menu');
+    if (!menu || !target()) return;
+    if (menu.querySelector('.vgl-report-item')) return;
+    const sep = document.createElement('div');
+    sep.className = 'vgl-settings-header vgl-report-item';
+    sep.textContent = 'Ajuda';
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'vgl-settings-item vgl-report-item';
+    item.textContent = '⚑ Denunciar vídeo';
+    item.addEventListener('click', () => { menu.hidden = true; open(); });
+    menu.append(sep, item);
+  }
+
+  const menu = root.querySelector('.vgl-settings-menu');
+  if (!menu) return;
+  ensureItem();
+  if (typeof MutationObserver === 'function') {
+    new MutationObserver(() => ensureItem()).observe(menu, { childList: true });
+  }
+}
+
+async function Ae(url, depth = 0, acc = null) {
+  if (depth > 5) throw new Error('cadeia de VAST Wrapper longa demais');
+  acc = acc || { impression: [], click: [], events: {} };
+
+  // Timeout: ad server lento não pode segurar o conteúdo principal parado atrás do pre-roll.
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
+  let xmlText;
   try {
-    fetch(e, { method: "GET", mode: "no-cors", keepalive: !0 });
-  } catch (t) {
+    const res = await fetch(url, ctrl ? { signal: ctrl.signal } : undefined);
+    if (!res.ok) throw new Error('VAST HTTP ' + res.status);
+    xmlText = await res.text();
+  } catch (e) {
+    // Falha de rede aqui costuma ser CORS: o ad server precisa responder Access-Control-Allow-Origin (com
+    // credenciais, o origin exato). Sem isso o navegador esconde a resposta e dá "Failed to fetch".
+    throw new Error(e && e.name === 'AbortError' ? 'VAST: tempo esgotado' : 'VAST não carregou (' + ((e && e.message) || 'rede/CORS') + ')');
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-}
-function M(i) {
-  (Array.isArray(i) ? i : i ? [i] : []).forEach(ft);
-}
-async function _e(i, e = 0) {
-  var h, p, v, k;
-  if (e > 3) throw new Error("cadeia de VAST Wrapper longa demais");
-  const s = await (await fetch(i)).text(), n = new DOMParser().parseFromString(s, "application/xml"), r = (p = (h = n.querySelector("Wrapper > VASTAdTagURI")) == null ? void 0 : h.textContent) == null ? void 0 : p.trim();
-  if (r)
-    return _e(r, e + 1);
-  const a = n.querySelector("Linear");
-  if (!a) throw new Error("VAST sem creative Linear (só anúncios lineares são suportados)");
-  const c = [...n.querySelectorAll("MediaFile")].map((_) => ({ url: _.textContent.trim(), type: _.getAttribute("type") || "" })).filter((_) => _.url), o = c.find((_) => _.type.includes("mp4")) || c[0];
-  if (!o) throw new Error("VAST sem MediaFile utilizável");
-  const l = (k = (v = n.querySelector("ClickThrough")) == null ? void 0 : v.textContent) == null ? void 0 : k.trim(), d = [...n.querySelectorAll("ClickTracking")].map((_) => _.textContent.trim()), m = [...n.querySelectorAll("Impression")].map((_) => _.textContent.trim()), f = a.getAttribute("skipoffset");
-  let y = 5;
-  if (f && /^\d\d:\d\d:\d\d$/.test(f)) {
-    const [_, b, S] = f.split(":").map(Number);
-    y = _ * 3600 + b * 60 + S;
+
+  const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
+  if (doc.querySelector('parsererror')) throw new Error('VAST inválido (XML malformado)');
+  const txt = (el) => (el && el.textContent ? el.textContent.trim() : '');
+
+  // Rastreio de CADA nível da cadeia (Wrapper também conta impressão/clique/eventos pro anunciante).
+  doc.querySelectorAll('Impression').forEach((el) => { const u = txt(el); if (u) acc.impression.push(u); });
+  doc.querySelectorAll('ClickTracking').forEach((el) => { const u = txt(el); if (u) acc.click.push(u); });
+  doc.querySelectorAll('TrackingEvents > Tracking').forEach((el) => {
+    const ev = el.getAttribute('event');
+    const u = txt(el);
+    if (ev && u) (acc.events[ev] = acc.events[ev] || []).push(u);
+  });
+
+  const wrapperUri = txt(doc.querySelector('Wrapper > VASTAdTagURI')) || txt(doc.querySelector('VASTAdTagURI'));
+  if (wrapperUri) return Ae(wrapperUri, depth + 1, acc);
+
+  const linear = doc.querySelector('Linear');
+  if (!linear) {
+    throw new Error(doc.querySelector('Ad')
+      ? 'VAST sem creative Linear (só anúncios lineares são suportados)'
+      : 'VAST vazio (o ad server não tem anúncio pra entregar agora)');
   }
-  const u = {};
-  return n.querySelectorAll("TrackingEvents > Tracking").forEach((_) => {
-    const b = _.getAttribute("event");
-    b && (u[b] || (u[b] = [])).push(_.textContent.trim());
-  }), {
-    videoUrl: o.url,
-    clickUrl: l,
-    skipAfter: y,
+
+  // Só vídeo que ESTE navegador toca (descarta VPAID/JS e HLS onde não há suporte); prefere mp4 perto de 854px.
+  const probe = document.createElement('video');
+  const files = [...doc.querySelectorAll('MediaFile')]
+    .map((el) => ({
+      url: txt(el),
+      type: (el.getAttribute('type') || '').toLowerCase(),
+      width: parseInt(el.getAttribute('width'), 10) || 0,
+      api: el.getAttribute('apiFramework') || ''
+    }))
+    .filter((m) => m.url && !m.api && !/javascript|flash/.test(m.type) && (m.type.startsWith('video/') || m.type.includes('mpegurl') || /\.(mp4|webm|m3u8)(\?|$)/i.test(m.url)))
+    .filter((m) => !m.type || probe.canPlayType(m.type) !== '');
+  if (!files.length) throw new Error('VAST sem MediaFile utilizável');
+  files.sort((a, b) => (b.type.includes('mp4') - a.type.includes('mp4')) || (Math.abs(a.width - 854) - Math.abs(b.width - 854)));
+  const best = files[0];
+
+  const duration = txt(linear.querySelector('Duration'));
+  const toSec = (hms) => {
+    const m = /^(\d+):(\d\d):(\d\d)(?:\.\d+)?$/.exec(hms || '');
+    return m ? (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]) : null;
+  };
+  const skipOffset = linear.getAttribute('skipoffset');
+  let skipAfter = 5;
+  if (skipOffset) {
+    const pct = /^(\d+(?:\.\d+)?)%$/.exec(skipOffset.trim());
+    const abs = toSec(skipOffset.trim());
+    const total = toSec(duration);
+    if (abs !== null) skipAfter = abs;
+    else if (pct && total) skipAfter = Math.round(total * parseFloat(pct[1]) / 100);
+  }
+
+  const ct = txt(doc.querySelector('ClickThrough'));
+  return {
+    videoUrl: best.url,
+    clickUrl: ct || undefined,
+    skipAfter,
     tracking: {
-      impression: m,
-      click: d,
-      start: u.start,
-      complete: u.complete,
-      firstQuartile: u.firstQuartile,
-      midpoint: u.midpoint,
-      thirdQuartile: u.thirdQuartile,
-      skip: u.skip
+      impression: acc.impression,
+      click: acc.click,
+      start: acc.events.start,
+      complete: acc.events.complete,
+      firstQuartile: acc.events.firstQuartile,
+      midpoint: acc.events.midpoint,
+      thirdQuartile: acc.events.thirdQuartile,
+      skip: acc.events.skip
     }
   };
 }
-class pt {
+class $t {
   constructor({ root: e, onEvent: t }) {
     this.root = e, this.onEvent = t || (() => {
     }), this.midrollsFired = /* @__PURE__ */ new Set(), this._overlayTimer = null;
@@ -1758,45 +2397,45 @@ class pt {
       const s = document.createElement("div");
       s.className = "vgl-ad-break";
       const n = document.createElement("video");
-      n.className = "vgl-ad-video", n.src = e.videoUrl, n.autoplay = !0, n.playsInline = !0, n.muted = !1;
-      const r = document.createElement("div");
-      r.className = "vgl-ad-badge", r.textContent = "Anúncio";
-      const a = document.createElement("button");
-      a.className = "vgl-ad-skip", a.type = "button", a.disabled = !0;
-      const c = (u = e.skipAfter) != null ? u : 5;
-      a.textContent = c > 0 ? `Pular em ${c}s` : "Pular anúncio", s.append(n, r, a), this.root.appendChild(s);
-      let o = !1, l = { first: !1, mid: !1, third: !1 };
-      const d = (h) => {
-        var p, v;
-        o || (o = !0, clearInterval(y), M(h ? (p = e.tracking) == null ? void 0 : p.skip : (v = e.tracking) == null ? void 0 : v.complete), s.remove(), t());
+      n.className = "vgl-ad-video", n.src = e.videoUrl, n.autoplay = !0, n.playsInline = !0, n.muted = !1,n.addEventListener("loadeddata",()=>{const p=n.play();p&&p.catch&&p.catch(()=>{n.muted=!0;n.play().catch(()=>{})})},{once:!0}),setTimeout(()=>{n.isConnected&&n.readyState<3&&n.currentTime===0&&n.dispatchEvent(new Event("error"))},1e4);
+      const i = document.createElement("div");
+      i.className = "vgl-ad-badge", i.textContent = "Anúncio";
+      const o = document.createElement("button");
+      o.className = "vgl-ad-skip", o.type = "button", o.disabled = !0;
+      const a = (u = e.skipAfter) != null ? u : 5;
+      o.textContent = a > 0 ? `Pular em ${a}s` : "Pular anúncio", s.append(n, i, o), this.root.appendChild(s);
+      let l = !1, c = { first: !1, mid: !1, third: !1 };
+      const h = (p) => {
+        var f, y;
+        l || (l = !0, clearInterval(_), I(p ? (f = e.tracking) == null ? void 0 : f.skip : (y = e.tracking) == null ? void 0 : y.complete), s.remove(), t());
       }, m = () => {
-        var h;
-        e.clickUrl && (M((h = e.tracking) == null ? void 0 : h.click), this.emit("ad:click", { videoUrl: e.videoUrl, clickUrl: e.clickUrl }), window.open(e.clickUrl, "_blank", "noopener"));
+        var p;
+        e.clickUrl && (I((p = e.tracking) == null ? void 0 : p.click), this.emit("ad:click", { videoUrl: e.videoUrl, clickUrl: e.clickUrl }), window.open(e.clickUrl, "_blank", "noopener"));
       };
       n.addEventListener("click", m), n.addEventListener("timeupdate", () => {
-        var p, v, k;
+        var f, y, b;
         if (!n.duration) return;
-        const h = n.currentTime / n.duration;
-        h >= 0.25 && !l.first && (l.first = !0, M((p = e.tracking) == null ? void 0 : p.firstQuartile)), h >= 0.5 && !l.mid && (l.mid = !0, M((v = e.tracking) == null ? void 0 : v.midpoint)), h >= 0.75 && !l.third && (l.third = !0, M((k = e.tracking) == null ? void 0 : k.thirdQuartile));
-      }), n.addEventListener("ended", () => d(!1)), n.addEventListener("error", () => d(!0));
-      let f = c;
-      const y = setInterval(() => {
-        f -= 1, f > 0 ? a.textContent = `Pular em ${f}s` : (a.disabled = !1, a.textContent = "Pular anúncio ▸", clearInterval(y));
+        const p = n.currentTime / n.duration;
+        p >= 0.25 && !c.first && (c.first = !0, I((f = e.tracking) == null ? void 0 : f.firstQuartile)), p >= 0.5 && !c.mid && (c.mid = !0, I((y = e.tracking) == null ? void 0 : y.midpoint)), p >= 0.75 && !c.third && (c.third = !0, I((b = e.tracking) == null ? void 0 : b.thirdQuartile));
+      }), n.addEventListener("ended", () => h(!1)), n.addEventListener("error", () => h(!0));
+      let d = a;
+      const _ = setInterval(() => {
+        d -= 1, d > 0 ? o.textContent = `Pular em ${d}s` : (o.disabled = !1, o.textContent = "Pular anúncio ▸", clearInterval(_));
       }, 1e3);
-      c <= 0 && (a.disabled = !1, a.textContent = "Pular anúncio ▸", clearInterval(y)), a.addEventListener("click", (h) => {
-        h.stopPropagation(), a.disabled || d(!0);
+      a <= 0 && (o.disabled = !1, o.textContent = "Pular anúncio ▸", clearInterval(_)), o.addEventListener("click", (p) => {
+        p.stopPropagation(), o.disabled || h(!0);
       }), n.addEventListener("playing", () => {
-        var h, p;
-        M((h = e.tracking) == null ? void 0 : h.impression), M((p = e.tracking) == null ? void 0 : p.start), this.emit("ad:impression", { videoUrl: e.videoUrl });
+        var p, f;
+        I((p = e.tracking) == null ? void 0 : p.impression), I((f = e.tracking) == null ? void 0 : f.start), this.emit("ad:impression", { videoUrl: e.videoUrl });
       }, { once: !0 });
     });
   }
   async playFromVast(e) {
     try {
-      const t = await _e(e);
+      const t = await Ae(e);
       await this.playVideoAd(t);
     } catch (t) {
-      this.emit("ad:error", { reason: t.message });
+      this.emit("ad:error",{reason:t.message}),console.warn("[VagalunPlayer] anúncio VAST não exibido:",t.message);
     }
   }
   /**
@@ -1804,7 +2443,7 @@ class pt {
    * inteiro nem a barra de controles. Some sozinho depois de `showFor`.
    */
   showOverlay(e) {
-    var c, o;
+    var a, l;
     if (!e || !e.imageUrl && !e.html) return;
     this.hideOverlay();
     const t = document.createElement("div");
@@ -1813,23 +2452,23 @@ class pt {
     s.className = "vgl-ad-overlay-close", s.type = "button", s.setAttribute("aria-label", "Fechar anúncio"), s.textContent = "✕";
     const n = document.createElement("a");
     if (n.className = "vgl-ad-overlay-content", n.href = e.clickUrl || "#", n.target = "_blank", n.rel = "noopener", e.imageUrl) {
-      const l = document.createElement("img");
-      l.src = e.imageUrl, l.alt = e.alt || "Anúncio", n.appendChild(l);
+      const c = document.createElement("img");
+      c.src = e.imageUrl, c.alt = e.alt || "Anúncio", n.appendChild(c);
     } else e.html && (n.innerHTML = e.html);
-    const r = document.createElement("span");
-    r.className = "vgl-ad-overlay-label", r.textContent = "Publicidade", n.appendChild(r), n.addEventListener("click", (l) => {
-      var d;
+    const i = document.createElement("span");
+    i.className = "vgl-ad-overlay-label", i.textContent = "Publicidade", n.appendChild(i), n.addEventListener("click", (c) => {
+      var h;
       if (!e.clickUrl) {
-        l.preventDefault();
+        c.preventDefault();
         return;
       }
-      M((d = e.tracking) == null ? void 0 : d.click), this.emit("ad:click", { overlay: !0, clickUrl: e.clickUrl });
-    }), s.addEventListener("click", (l) => {
-      l.preventDefault(), l.stopPropagation(), this.hideOverlay();
-    }), t.append(n, s), this.root.appendChild(t), this._overlayEl = t, M((c = e.tracking) == null ? void 0 : c.impression), this.emit("ad:impression", { overlay: !0 });
-    const a = (o = e.showFor) != null ? o : 8;
-    a > 0 && (this._overlayTimer = setTimeout(() => this.hideOverlay(), a * 1e3), t.addEventListener("mouseenter", () => clearTimeout(this._overlayTimer)), t.addEventListener("mouseleave", () => {
-      this._overlayTimer = setTimeout(() => this.hideOverlay(), a * 1e3);
+      I((h = e.tracking) == null ? void 0 : h.click), this.emit("ad:click", { overlay: !0, clickUrl: e.clickUrl });
+    }), s.addEventListener("click", (c) => {
+      c.preventDefault(), c.stopPropagation(), this.hideOverlay();
+    }), t.append(n, s), this.root.appendChild(t), this._overlayEl = t, I((a = e.tracking) == null ? void 0 : a.impression), this.emit("ad:impression", { overlay: !0 });
+    const o = (l = e.showFor) != null ? l : 8;
+    o > 0 && (this._overlayTimer = setTimeout(() => this.hideOverlay(), o * 1e3), t.addEventListener("mouseenter", () => clearTimeout(this._overlayTimer)), t.addEventListener("mouseleave", () => {
+      this._overlayTimer = setTimeout(() => this.hideOverlay(), o * 1e3);
     }));
   }
   hideOverlay() {
@@ -1839,11 +2478,11 @@ class pt {
     this.hideOverlay();
   }
 }
-const mt = "1.0.0";
-function gt() {
+const Ot = "1.0.0";
+function Nt() {
   return `vgl-${Math.random().toString(36).slice(2, 9)}`;
 }
-class _t {
+class Me {
   /**
    * @param {string|HTMLElement} target - seletor CSS ou elemento onde o player será montado
    * @param {object} options
@@ -1866,26 +2505,27 @@ class _t {
     const s = typeof e == "string" ? document.querySelector(e) : e;
     if (!s)
       throw new Error("VagalunPlayer: elemento alvo não encontrado");
-    if (this.options = t, this.playerId = t.playerId || gt(), this._listeners = {}, this._midrollTimes = t.ads && t.ads.midroll || [], this._midrollsFired = /* @__PURE__ */ new Set(), this._destroyed = !1, this.root = document.createElement("div"), this.root.className = "vgl-root", this.root.tabIndex = 0, this.video = document.createElement("video"), this.video.className = "vgl-video", this.video.playsInline = !0, this.video.preload = t.preload || "metadata", t.poster && (this.video.poster = t.poster), t.loop && (this.video.loop = !0), t.muted && (this.video.muted = !0), t.autoplay && (this.video.autoplay = !0), this.root.appendChild(this.video), s.innerHTML = "", s.appendChild(this.root), this.ads = new pt({
+    if (this.options = t, this.playerId = t.playerId || Nt(), this._listeners = {}, this._midrollTimes = t.ads && t.ads.midroll || [], this._midrollsFired = /* @__PURE__ */ new Set(), this._destroyed = !1, this.root = document.createElement("div"), this.root.className = "vgl-root", this.root.tabIndex = 0, this.video = document.createElement("video"), this.video.className = "vgl-video", this.video.playsInline = !0, this.video.preload = t.preload || "metadata", t.poster && (this.video.poster = t.poster), t.loop && (this.video.loop = !0), t.muted && (this.video.muted = !0), t.autoplay && (this.video.autoplay = !0), this.root.appendChild(this.video), s.innerHTML = "", s.appendChild(this.root), this.ads = new $t({
       root: this.root,
-      onEvent: (r, a) => this._emit(r, a)
-    }), this.engine = new dt(this.video, {
-      onEvent: (r, a) => this._handleEngineEvent(r, a),
-      onQualityLevels: (r) => this.controls && this.controls.setQualityLevels(r)
-    }), this.controls = ut({
+      onEvent: (i, o) => this._emit(i, o)
+    }), this.engine = new Rt(this.video, {
+      onEvent: (i, o) => this._handleEngineEvent(i, o),
+      onQualityLevels: (i) => this.controls && this.controls.setQualityLevels(i)
+    }), this.controls = Ut({
       root: this.root,
       video: this.video,
       engine: this.engine,
       playerId: this.playerId
     }), this._onTimeUpdate = () => this._checkMidrolls(), this.video.addEventListener("timeupdate", this._onTimeUpdate), t.sources && this.setSources(t.sources, { resumeTime: t.resumeTime }), t.ads && t.ads.overlay) {
-      const r = (n = t.ads.overlay.delay) != null ? n : 4;
+      const i = (n = t.ads.overlay.delay) != null ? n : 4;
       this._overlayTimer = setTimeout(() => {
         this._destroyed || this.ads.showOverlay(t.ads.overlay);
-      }, r * 1e3);
+      }, i * 1e3);
     }
-    t.ads && (t.ads.preroll || t.ads.prerollVast) && this._playPreroll();
+    t.ads&&(t.ads.preroll||t.ads.prerollVast)&&this._schedulePreroll(t);vglAttachReport(this)
   }
-  async _playPreroll() {
+  _schedulePreroll(o){if(o.autoplay){this._playPreroll();return}const v=this.video,h=()=>{v.removeEventListener("play",h);this._destroyed||(v.pause(),this._playPreroll())};v.addEventListener("play",h)}
+async _playPreroll(){
     const { preroll: e, prerollVast: t } = this.options.ads || {};
     try {
       this.video.pause(), t ? await this.ads.playFromVast(t) : e && await this.ads.playVideoAd(e);
@@ -1971,7 +2611,8 @@ class _t {
     this._destroyed = !0, clearTimeout(this._overlayTimer), this.video.removeEventListener("timeupdate", this._onTimeUpdate), this.engine.destroy(), this.ads.destroy(), this.root.remove(), this._listeners = {};
   }
 }
-_t.VERSION = mt;
+Me.VERSION = Ot;
+Me.p2pFetchFile = Ct;
 export {
-  _t as default
+  Me as default
 };

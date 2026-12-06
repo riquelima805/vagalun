@@ -18,11 +18,13 @@
 function track(url) {
   if (!url) return;
   const final = url.replace(/\[CACHEBUSTER\]/g, String(Date.now())).replace(/\[TIMESTAMP\]/g, new Date().toISOString());
+  // Pixel de VAST é GET. O <img> funciona cross-origin sem CORS e todo ad server conta; sendBeacon manda POST,
+  // que vários trackers recusam (impressão "some" do relatório do anunciante).
   try {
-    if (navigator.sendBeacon) {
-      navigator.sendBeacon(final);
-      return;
-    }
+    const img = new Image();
+    img.referrerPolicy = 'no-referrer-when-downgrade';
+    img.src = final;
+    return;
   } catch {}
   try {
     fetch(final, { method: 'GET', mode: 'no-cors', keepalive: true });
@@ -33,56 +35,93 @@ function trackAll(urls) {
   (Array.isArray(urls) ? urls : urls ? [urls] : []).forEach(track);
 }
 
-async function fetchVast(url, depth = 0) {
-  if (depth > 3) throw new Error('cadeia de VAST Wrapper longa demais');
-  const res = await fetch(url);
-  const xmlText = await res.text();
+async function fetchVast(url, depth = 0, acc = null) {
+  if (depth > 5) throw new Error('cadeia de VAST Wrapper longa demais');
+  acc = acc || { impression: [], click: [], events: {} };
+
+  // Timeout: ad server lento não pode segurar o conteúdo principal parado atrás do pre-roll.
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
+  let xmlText;
+  try {
+    const res = await fetch(url, ctrl ? { signal: ctrl.signal } : undefined);
+    if (!res.ok) throw new Error('VAST HTTP ' + res.status);
+    xmlText = await res.text();
+  } catch (e) {
+    // Falha de rede aqui costuma ser CORS: o ad server precisa responder Access-Control-Allow-Origin (com
+    // credenciais, o origin exato). Sem isso o navegador esconde a resposta e dá "Failed to fetch".
+    throw new Error(e && e.name === 'AbortError' ? 'VAST: tempo esgotado' : 'VAST não carregou (' + ((e && e.message) || 'rede/CORS') + ')');
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
   const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
+  if (doc.querySelector('parsererror')) throw new Error('VAST inválido (XML malformado)');
+  const txt = (el) => (el && el.textContent ? el.textContent.trim() : '');
 
-  const wrapperUri = doc.querySelector('Wrapper > VASTAdTagURI')?.textContent?.trim();
-  if (wrapperUri) {
-    return fetchVast(wrapperUri, depth + 1);
-  }
-
-  const linear = doc.querySelector('Linear');
-  if (!linear) throw new Error('VAST sem creative Linear (só anúncios lineares são suportados)');
-
-  const mediaFiles = [...doc.querySelectorAll('MediaFile')]
-    .map((el) => ({ url: el.textContent.trim(), type: el.getAttribute('type') || '' }))
-    .filter((m) => m.url);
-  const mp4 = mediaFiles.find((m) => m.type.includes('mp4')) || mediaFiles[0];
-  if (!mp4) throw new Error('VAST sem MediaFile utilizável');
-
-  const clickThrough = doc.querySelector('ClickThrough')?.textContent?.trim();
-  const clickTracking = [...doc.querySelectorAll('ClickTracking')].map((el) => el.textContent.trim());
-  const impressions = [...doc.querySelectorAll('Impression')].map((el) => el.textContent.trim());
-  const skipOffset = linear.getAttribute('skipoffset'); // ex: "00:00:05"
-  let skipAfter = 5;
-  if (skipOffset && /^\d\d:\d\d:\d\d$/.test(skipOffset)) {
-    const [h, m, s] = skipOffset.split(':').map(Number);
-    skipAfter = h * 3600 + m * 60 + s;
-  }
-
-  const trackingEvents = {};
+  // Rastreio de CADA nível da cadeia (Wrapper também conta impressão/clique/eventos pro anunciante).
+  doc.querySelectorAll('Impression').forEach((el) => { const u = txt(el); if (u) acc.impression.push(u); });
+  doc.querySelectorAll('ClickTracking').forEach((el) => { const u = txt(el); if (u) acc.click.push(u); });
   doc.querySelectorAll('TrackingEvents > Tracking').forEach((el) => {
     const ev = el.getAttribute('event');
-    if (!ev) return;
-    (trackingEvents[ev] ||= []).push(el.textContent.trim());
+    const u = txt(el);
+    if (ev && u) (acc.events[ev] = acc.events[ev] || []).push(u);
   });
 
+  const wrapperUri = txt(doc.querySelector('Wrapper > VASTAdTagURI')) || txt(doc.querySelector('VASTAdTagURI'));
+  if (wrapperUri) return fetchVast(wrapperUri, depth + 1, acc);
+
+  const linear = doc.querySelector('Linear');
+  if (!linear) {
+    throw new Error(doc.querySelector('Ad')
+      ? 'VAST sem creative Linear (só anúncios lineares são suportados)'
+      : 'VAST vazio (o ad server não tem anúncio pra entregar agora)');
+  }
+
+  // Só vídeo que ESTE navegador toca (descarta VPAID/JS e HLS onde não há suporte); prefere mp4 perto de 854px.
+  const probe = document.createElement('video');
+  const files = [...doc.querySelectorAll('MediaFile')]
+    .map((el) => ({
+      url: txt(el),
+      type: (el.getAttribute('type') || '').toLowerCase(),
+      width: parseInt(el.getAttribute('width'), 10) || 0,
+      api: el.getAttribute('apiFramework') || ''
+    }))
+    .filter((m) => m.url && !m.api && !/javascript|flash/.test(m.type) && (m.type.startsWith('video/') || m.type.includes('mpegurl') || /\.(mp4|webm|m3u8)(\?|$)/i.test(m.url)))
+    .filter((m) => !m.type || probe.canPlayType(m.type) !== '');
+  if (!files.length) throw new Error('VAST sem MediaFile utilizável');
+  files.sort((a, b) => (b.type.includes('mp4') - a.type.includes('mp4')) || (Math.abs(a.width - 854) - Math.abs(b.width - 854)));
+  const best = files[0];
+
+  const duration = txt(linear.querySelector('Duration'));
+  const toSec = (hms) => {
+    const m = /^(\d+):(\d\d):(\d\d)(?:\.\d+)?$/.exec(hms || '');
+    return m ? (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]) : null;
+  };
+  const skipOffset = linear.getAttribute('skipoffset');
+  let skipAfter = 5;
+  if (skipOffset) {
+    const pct = /^(\d+(?:\.\d+)?)%$/.exec(skipOffset.trim());
+    const abs = toSec(skipOffset.trim());
+    const total = toSec(duration);
+    if (abs !== null) skipAfter = abs;
+    else if (pct && total) skipAfter = Math.round(total * parseFloat(pct[1]) / 100);
+  }
+
+  const ct = txt(doc.querySelector('ClickThrough'));
   return {
-    videoUrl: mp4.url,
-    clickUrl: clickThrough,
+    videoUrl: best.url,
+    clickUrl: ct || undefined,
     skipAfter,
     tracking: {
-      impression: impressions,
-      click: clickTracking,
-      start: trackingEvents.start,
-      complete: trackingEvents.complete,
-      firstQuartile: trackingEvents.firstQuartile,
-      midpoint: trackingEvents.midpoint,
-      thirdQuartile: trackingEvents.thirdQuartile,
-      skip: trackingEvents.skip
+      impression: acc.impression,
+      click: acc.click,
+      start: acc.events.start,
+      complete: acc.events.complete,
+      firstQuartile: acc.events.firstQuartile,
+      midpoint: acc.events.midpoint,
+      thirdQuartile: acc.events.thirdQuartile,
+      skip: acc.events.skip
     }
   };
 }
@@ -117,6 +156,16 @@ export class AdManager {
       adVideo.autoplay = true;
       adVideo.playsInline = true;
       adVideo.muted = false;
+      // Navegador bloqueia autoplay COM som sem gesto do usuário (o pre-roll dispara ao carregar a página):
+      // sem isso o <video> do anúncio ficava parado numa tela preta. Tenta com som e cai pra mudo.
+      adVideo.addEventListener('loadeddata', () => {
+        const pr = adVideo.play();
+        if (pr && pr.catch) pr.catch(() => { adVideo.muted = true; adVideo.play().catch(() => {}); });
+      }, { once: true });
+      // Anúncio que não começa em 10s não pode segurar o conteúdo: segue como se tivesse falhado.
+      const stallTimer = setTimeout(() => {
+        if (adVideo.readyState < 3 && adVideo.currentTime === 0) adVideo.dispatchEvent(new Event('error'));
+      }, 10000);
 
       const badge = document.createElement('div');
       badge.className = 'vgl-ad-badge';
@@ -139,6 +188,7 @@ export class AdManager {
         if (finished) return;
         finished = true;
         clearInterval(countdown);
+        clearTimeout(stallTimer);
         if (skipped) trackAll(adConfig.tracking?.skip);
         else trackAll(adConfig.tracking?.complete);
         overlay.remove();
@@ -196,6 +246,7 @@ export class AdManager {
       await this.playVideoAd(config);
     } catch (e) {
       this.emit('ad:error', { reason: e.message });
+      try { console.warn('[VagalunPlayer] anúncio VAST não exibido:', e.message); } catch {}
       // falhou o VAST -> não trava nada, conteúdo segue normalmente.
     }
   }

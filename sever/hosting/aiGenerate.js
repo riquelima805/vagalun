@@ -1,4 +1,15 @@
-
+// Construtor de sites com IA (painel: página inicial "AI Website Builder").
+//
+// Rotas (o painel em client/src/pages/Home.jsx já chama exatamente estas):
+//   POST /api/generate          { prompt, siteId? }  -> { id, url, updated }
+//        Gera (ou ajusta, se vier siteId) um rascunho em drafts/<id>/index.html. Sem login.
+//   GET  /drafts/:id            Preview do rascunho (usado no iframe do painel).
+//   POST /api/generate/publish  { draftId }  (Bearer token) -> { success, site }
+//        Publica o rascunho nos nós, igual ao upload de .zip.
+//
+// Usa a API da Groq (formato OpenAI). Variáveis do .env:
+//   GROQ_API_KEY (obrigatória), GROQ_MODEL, GROQ_REASONING_EFFORT (opcional, p/ modelos com raciocínio)
+//   GEN_PER_IP_PER_HOUR (8), GEN_MAX_CONCURRENT (3), DRAFT_TTL_DAYS (7)
 import fs from 'fs';
 import path from 'path';
 import crypto from 'node:crypto';
@@ -45,7 +56,7 @@ function atomicWrite(file, data) {
 export function registerGenerateRoutes(app, deps) {
   const {
     authenticate, sites, saveDB, findUserById, getPlan, uuidv4,
-    sitesDir, draftsDir, publishToGateway, publicBaseDomain,
+    sitesDir, draftsDir, publishToGateway, publicBaseDomain, resolveSiteDomain, mediaBytesOf,
   } = deps;
 
   const num = (name, def) => { const v = parseInt(process.env[name] ?? '', 10); return Number.isFinite(v) ? v : def; };
@@ -230,6 +241,17 @@ export function registerGenerateRoutes(app, deps) {
     if (site && site.userId !== req.userId) site = null;
     const isNew = !site;
 
+    // Endereço escolhido (opcional): "pato" -> pato.<domínio base>. Sem isso, fica o endereço automático.
+    // Aqui só vale nome da plataforma (sem DNS); domínio próprio continua pelo painel de domínio do site.
+    let chosenDomain = null;
+    const wantedSub = String(req.body?.subdomain || '').trim();
+    if (wantedSub && resolveSiteDomain) {
+      const r = resolveSiteDomain(wantedSub, site ? site.siteId : null);
+      if (r.error) return res.status(r.status).json({ error: r.error });
+      if (r.kind !== 'sub') return res.status(400).json({ error: 'Aqui só vale o nome do endereço (ex: pato). Domínio próprio é configurado no painel do site.' });
+      chosenDomain = r.domain;
+    }
+
     if (isNew) {
       const count = [...sites.values()].filter((s) => s.userId === req.userId).length;
       if (count >= plan.maxSites) {
@@ -245,7 +267,7 @@ export function registerGenerateRoutes(app, deps) {
     const otherBytes = [...sites.values()]
       .filter((s) => s.userId === req.userId && s.siteId !== siteId)
       .reduce((sum, s) => sum + (s.storageUsed || 0), 0);
-    if (otherBytes + bytes > limitBytes) {
+    if (otherBytes + bytes + (site && mediaBytesOf ? mediaBytesOf(site) : 0) > limitBytes) {
       return res.status(402).json({
         error: `Esse site passaria do limite de ${plan.storageMB} MB do plano ${plan.name}. Faça upgrade em /billing.`,
       });
@@ -261,7 +283,7 @@ export function registerGenerateRoutes(app, deps) {
 
       if (isNew) {
         const title = (fs.readFileSync(draftFile(draftId), 'utf8').match(/<title[^>]*>([^<]{1,80})<\/title>/i) || [])[1];
-        const domain = `${siteId}.${publicBaseDomain}`;
+        const domain = chosenDomain || `${siteId}.${publicBaseDomain}`;
         site = {
           siteId, userId: req.userId, name: (title || draftId).trim(), domain,
           status: 'ready', storageUsed: 0, trafficUsed: 0,
@@ -272,7 +294,12 @@ export function registerGenerateRoutes(app, deps) {
 
       const result = await publishToGateway(siteId, siteDir);
       site.gatewayDomain = result.domain;
-      site.storageUsed = bytes;
+      if (chosenDomain && !isNew && resolveSiteDomain) { // site já existente trocando de endereço; confere de novo (o publish é assíncrono)
+        const again = resolveSiteDomain(chosenDomain, site.siteId);
+        if (!again.error) { site.domain = chosenDomain; site.url = `https://${chosenDomain}`; }
+        else console.warn(`[generate] endereço ${chosenDomain} foi tomado durante a publicação; mantendo ${site.domain}`);
+      }
+      site.storageUsed = bytes + (mediaBytesOf ? mediaBytesOf(site) : 0);
       site.files = 'index.html';
       saveDB();
       fs.rmSync(siteDir, { recursive: true, force: true });

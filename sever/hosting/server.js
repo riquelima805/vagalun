@@ -1,21 +1,32 @@
 import express from 'express';
-import cors from 'cors';
 import dotenv from 'dotenv';
 import multer from 'multer';
 import { optimizeMediaFile, optimizeMediaDir, optimizeVideoBuffer, checkFfmpeg } from './mediaOptimize.js';
 import { registerGenerateRoutes } from './aiGenerate.js';
+import { registerSiteUploadRoutes } from './siteUpload.js';
 import { v4 as uuidv4 } from 'uuid';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import unzipper from 'unzipper';
+import { openSafeZip, extractZipToDir, looksLikeZip, ZipSafetyError } from './safeZip.js';
+import { PLANS, getPlan, planPriceUsdPerDay, MIN_RECHARGE_USD, MAX_RECHARGE_USD } from './plans.js';
+import { createSolPriceFeed, usdToSol, PriceUnavailableError } from './solPrice.js';
+import { openStore } from './store.js';
+import { chargeDeliveryBatch } from './delivery.js';
+import { installConsoleJson, installProcessHandlers, requestLogger, errorLogger, logger } from './logger.js';
+import { createSessionManager, csrfGuard, stripSessionCookies } from './sessions.js';
+import { createSolanaVerifier } from './solanaPayments.js';
+import { makePlatformHostCheck, buildAllowedOrigins, corsMiddleware, helmetMiddleware, buildLimiters } from './security.js';
 import QRCode from 'qrcode';
 import { createRequire } from 'module';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import nodemailer from 'nodemailer';
+
+// Logs em JSON (1 objeto por linha): a partir daqui TODO console.log/warn/error do código vira JSON.
+installConsoleJson({ service: 'hosting-web' });
+installProcessHandlers();
 
 // Carrega o .env sempre a partir da pasta deste arquivo, não do cwd de quem
 // iniciou o processo (pm2/systemd rodando de outra pasta ignorava o .env
@@ -27,6 +38,11 @@ const {
   publishSiteDir, resolvePublishTargets, resolveStreamTargets, uploadFileToGateway,
   deleteFileFromGateway, publishRoutes, fetchFileFromGateway, isStreamable,
 } = require('./gateway-client/publish.cjs');
+const { packFunctions, prepareStaticRoot, postAdmin } = require('./gateway-client/functionsBundle.cjs');
+
+const IS_PROD = process.env.NODE_ENV === 'production';
+// Teto global de conteúdo DESCOMPACTADO por zip (além do que sobra no plano do usuário).
+const ZIP_MAX_UNCOMPRESSED_BYTES = (Number(process.env.ZIP_MAX_UNCOMPRESSED_MB) || 500) * 1024 * 1024;
 
 const GATEWAY_URL = process.env.GATEWAY_URL || null;
 const GATEWAY_ADMIN_TOKEN = process.env.GATEWAY_ADMIN_TOKEN || null;
@@ -41,11 +57,116 @@ const RESERVED_SUBDOMAINS = new Set(
     .split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
 );
 
+// ===== Endereço escolhido pela pessoa (Etapa A) =====
+// Nomes que ninguém pode escolher (além de RESERVED_SUBDOMAINS). Só vale pra ESCOLHA: não muda o roteamento.
+const NAME_BLOCKLIST = new Set([
+  ...RESERVED_SUBDOMAINS,
+  ...('admin,painel,dashboard,mail,smtp,imap,pop,ftp,ns1,ns2,static,assets,login,billing,status,support,suporte,'
+    + 'root,vagalun,p2p,raw,drafts,videos,webmail,secure,pagamento,pay').split(','),
+]);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const SUBDOMAIN_RE = /^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/; // 3 a 40 caracteres
+const HOSTNAME_RE = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+
+// "pato" | "pato.vagalun.shop" | "https://pato.vagalun.shop/" -> { kind:'sub', sub, domain }
+// "meusite.com" -> { kind:'custom', domain } (esse ainda passa pela verificação de DNS em /domain)
+function parseDomainInput(input) {
+  let s = String(input ?? '').trim().toLowerCase();
+  s = s.replace(/^https?:\/\//, '').replace(/[\/?#].*$/, '').replace(/\.$/, '');
+  if (!s) return { error: 'Informe o endereço.' };
+  const base = PUBLIC_BASE_DOMAIN.toLowerCase();
+  let sub = null;
+  if (s === base) return { error: 'Esse endereço é da plataforma.' };
+  if (s.endsWith(`.${base}`)) sub = s.slice(0, -(base.length + 1));
+  else if (!s.includes('.')) sub = s;
+  if (sub !== null) {
+    if (!SUBDOMAIN_RE.test(sub)) {
+      return { error: 'Use de 3 a 40 caracteres: letras minúsculas, números e hífen (sem hífen no começo ou no fim).' };
+    }
+    if (sub.includes('--')) return { error: 'Não use dois hífens seguidos.' };
+    if (UUID_RE.test(sub)) return { error: 'Escolha um nome em vez de um código.' };
+    if (NAME_BLOCKLIST.has(sub)) return { error: `O nome "${sub}" é reservado. Escolha outro.` };
+    return { kind: 'sub', sub, domain: `${sub}.${base}` };
+  }
+  if (!HOSTNAME_RE.test(s)) return { error: 'Domínio inválido.' };
+  return { kind: 'custom', domain: s };
+}
+
+// Chave de comparação: "cole" (formato antigo) == "cole.vagalun.shop"; "www.x.com" == "x.com".
+function domainKey(d) {
+  let k = String(d || '').trim().toLowerCase();
+  if (!k) return '';
+  if (!k.includes('.')) k += `.${PUBLIC_BASE_DOMAIN.toLowerCase()}`;
+  if (k.startsWith('www.')) k = k.slice(4);
+  return k;
+}
+
+function domainTaken(domain, exceptSiteId) {
+  const k = domainKey(domain);
+  const base = PUBLIC_BASE_DOMAIN.toLowerCase();
+  for (const s of sites.values()) {
+    if (exceptSiteId && s.siteId === exceptSiteId) continue;
+    if (domainKey(s.domain) === k) return true;
+    if (`${s.siteId}.${base}` === k) return true;
+  }
+  return false;
+}
+
+// Valida + confere unicidade. Retorna { domain, kind } ou { status, error }.
+function resolveSiteDomain(input, exceptSiteId) {
+  const p = parseDomainInput(input);
+  if (p.error) return { status: 400, error: p.error };
+  if (domainTaken(p.domain, exceptSiteId)) {
+    return { status: 409, error: `O endereço ${p.domain} já está em uso. Escolha outro.` };
+  }
+  return { domain: p.domain, kind: p.kind };
+}
+
+// ===== Tráfego de /raw e /p2p no plano do dono do site (Etapa A) =====
+const fileOwnerCache = new Map(); // fileId -> siteId
+function findRouteOwner(fileId) {
+  if (!fileId) return null;
+  const hit = fileOwnerCache.get(fileId);
+  if (hit) {
+    const s = sites.get(hit);
+    const r = s && [...(s.lastRoutes || []), ...(s.media || []).map((m) => ({ fileId: m.fileId, path: m.name, contentType: m.contentType }))].find((x) => x.fileId === fileId);
+    if (r) return { site: s, route: r };
+    fileOwnerCache.delete(fileId);
+  }
+  for (const s of sites.values()) {
+    const r = [...(s.lastRoutes || []), ...(s.media || []).map((m) => ({ fileId: m.fileId, path: m.name, contentType: m.contentType }))].find((x) => x.fileId === fileId);
+    if (r) {
+      if (fileOwnerCache.size > 5000) fileOwnerCache.clear();
+      fileOwnerCache.set(fileId, s.siteId);
+      return { site: s, route: r };
+    }
+  }
+  return null;
+}
+// Vídeo/áudio é cobrado por minuto pelo player: não entra no tráfego do plano.
+function isMediaRoute(route) {
+  const ct = String(route?.contentType || '').toLowerCase();
+  return ct.startsWith('video/') || ct.startsWith('audio/') || isStreamable(String(route?.path || ''));
+}
+// saveDB reescreve o db.json inteiro: no /raw (muitas requisições Range) junta num salvamento a cada 5 s.
+// Mídia enviada pelo próprio site (Etapa B): soma na mesma cota/armazenamento do site.
+function mediaBytesOf(site) {
+  return ((site && site.media) || []).reduce((n, m) => n + (m.counted ? (m.size || 0) : 0), 0);
+}
+let trafficSaveTimer = null;
+function scheduleTrafficSave() {
+  if (trafficSaveTimer) return;
+  trafficSaveTimer = setTimeout(() => {
+    trafficSaveTimer = null;
+    try { saveDB(); } catch (e) { console.error('[traffic] saveDB falhou:', e.message); }
+  }, 5000);
+}
+
 const INFRA_NODE_IDS = new Set(
   (process.env.GATEWAY_RELAY_NODE_ID || 'gateway-1').split(',').map((s) => s.trim()).filter(Boolean)
 );
 function isInfraNodeId(nodeId) {
-  return INFRA_NODE_IDS.has(nodeId) || nodeId.startsWith('publisher-') || nodeId.startsWith('hosting-platform-');
+  return INFRA_NODE_IDS.has(nodeId) || nodeId.startsWith('publisher-') || nodeId.startsWith('hosting-platform-') || nodeId.startsWith('lab-'); // lab-* = só executa backend, não guarda arquivo
 }
 async function getOnlineRelayNodeIds() {
   if (!GATEWAY_RELAY_URL) return [];
@@ -207,7 +328,7 @@ async function publishSiteRoutes(site, routes) {
   const result = await publishRoutes(siteDomain(site.siteId), routes, gwOpts);
   site.lastRoutes = routes;
   site.gatewayDomain = result.domain;
-  site.storageUsed = routes.reduce((sum, r) => sum + (r.size || 0), 0);
+  site.storageUsed = routes.reduce((sum, r) => sum + (r.size || 0), 0) + mediaBytesOf(site);
   saveDB();
   return result;
 }
@@ -224,7 +345,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const JWT_SECRET = process.env.JWT_SECRET || 'secret-key-change-in-prod';
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET || JWT_SECRET.length < 32 || /^secret-key-change/i.test(JWT_SECRET)) {
+  console.error('[hosting] JWT_SECRET ausente ou fraca (mínimo 32 caracteres). Gere com: node scripts/gen-secrets.js. Abortando.');
+  process.exit(1);
+}
 
 // ============ VERIFICAÇÃO DE E-MAIL ============
 // Sem SMTP configurado (dev/local), a plataforma não trava: o link de
@@ -264,66 +389,26 @@ async function sendVerificationEmail(user) {
   }
 }
 
-// ============ PLANOS ============
-// storageMB / trafficMB em MB. price em R$ (reais).
-const PLANS = {
-  free:     { name: 'Free',     price: 0,  storageMB: 1,      trafficMB: 30,      maxSites: 1  },
-  basic:    { name: 'Basic',    price: 5,  storageMB: 500,    trafficMB: 5000,    maxSites: 3  },
-  pro:      { name: 'Pro',      price: 10, storageMB: 2000,   trafficMB: 20000,   maxSites: 10 },
-  business: { name: 'Business', price: 30, storageMB: 10000,  trafficMB: 100000,  maxSites: 50 }
-};
-// Nomes antigos de plano que já foram gravados no banco (ex: users que
-// assinaram antes do rename) mas não existem mais em PLANS. Sem isso,
-// PLANS[user.plan] vem undefined e getPlan cai silenciosamente no free
-// (1 MB) mesmo pra quem pagou um plano alto — foi o bug do zip de 1 MB.
-const PLAN_ALIASES = { starter: 'basic' };
-function getPlan(user) {
-  const key = PLAN_ALIASES[user?.plan] || user?.plan;
-  return PLANS[key] || PLANS.free;
+// ============ MOEDA: tudo em USD ============
+// Preço dos planos, saldo, recarga e débito diário são USD (plans.js). SOL só aparece na hora de pagar:
+// a recarga em SOL é convertida pela cotação do momento (solPrice.js) e essa cotação fica travada no pedido.
+const solFeed = createSolPriceFeed();
+const priceError = (res, e) => (e instanceof PriceUnavailableError ? res.status(503).json({ error: e.message }) : null);
+function validRechargeUsd(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < MIN_RECHARGE_USD) return { error: `Recarga mínima: US$ ${MIN_RECHARGE_USD}.` };
+  if (n > MAX_RECHARGE_USD) return { error: `Recarga máxima: US$ ${MAX_RECHARGE_USD}.` };
+  return { value: Math.round(n * 100) / 100 }; // centavos
 }
 
-// ============ COBRANÇA DIÁRIA (saldo em SOL) ============
-// price (R$/mês) do PLANS vira um custo em SOL por dia. Free não cobra
-// (fica de fora do débito diário, sem risco de ser congelado por saldo).
-const SOL_BRL_RATE = Number(process.env.SOL_BRL_RATE || 500); // mesma taxa usada no checkout Solana
-function planPriceSolPerDay(planKey) {
-  const plan = PLANS[planKey];
-  if (!plan || plan.price <= 0) return 0;
-  return (plan.price / SOL_BRL_RATE) / 30;
-}
-
-// ============ COTAÇÃO R$ -> US$ (só pra exibição, não afeta cobrança) ============
-// Busca numa API pública gratuita e guarda em cache por um tempo, com um
-// valor fixo de fallback (env BRL_USD_FALLBACK_RATE) caso a API falhe ou o
-// servidor não tenha saída pra internet nesse momento — nunca deixa a tela
-// de billing quebrar por causa disso.
-const BRL_USD_FALLBACK_RATE = Number(process.env.BRL_USD_FALLBACK_RATE || 0.18);
-const BRL_USD_CACHE_MS = 60 * 60 * 1000; // 1 hora
-let brlUsdCache = { rate: BRL_USD_FALLBACK_RATE, fetchedAt: 0 };
-
-async function getBrlToUsdRate() {
-  if (Date.now() - brlUsdCache.fetchedAt < BRL_USD_CACHE_MS) {
-    return brlUsdCache.rate;
-  }
-  try {
-    const resp = await fetch('https://open.er-api.com/v6/latest/BRL');
-    const data = await resp.json();
-    const rate = data?.rates?.USD;
-    if (typeof rate === 'number' && rate > 0) {
-      brlUsdCache = { rate, fetchedAt: Date.now() };
-    }
-  } catch (err) {
-    console.error('[billing] falha ao buscar cotação BRL->USD, usando fallback:', err.message);
-  }
-  return brlUsdCache.rate;
-}
-// Dias que um site fica congelado (site.status = 'frozen') sem saldo antes
-// de ser apagado de vez. Configurável via .env pra devnet poder testar rápido.
+// ============ COBRANÇA (agora em worker.js) ============
+// A cobrança diária e a reconciliação Solana NÃO rodam mais neste processo: ficam no worker
+// (worker.js + billing.js), com estado no SQLite — reiniciar o web não perde nada e dois processos
+// não cobram em dobro. Aqui sobra só o que depende do gateway: apagar de vez os sites que o worker
+// marcou como 'expired' (congelados por falta de saldo há mais de FROZEN_DELETE_AFTER_DAYS).
 const FROZEN_DELETE_AFTER_DAYS = Number(process.env.FROZEN_DELETE_AFTER_DAYS || 7);
-const BILLING_INTERVAL_MS = Number(process.env.BILLING_INTERVAL_MS || 24 * 60 * 60 * 1000);
+const BILLING_HISTORY_MAX_DAYS = 90;
 
-// Apaga de vez um site congelado há tempo demais: local, no gateway (best
-// effort) e do banco.
 async function deleteSiteHard(site) {
   try {
     const siteDir = path.join(sitesDir, site.siteId);
@@ -331,137 +416,25 @@ async function deleteSiteHard(site) {
   } catch (err) {
     console.error(`[billing] falha ao apagar pasta local do site ${site.siteId}:`, err.message);
   }
+  const files = [...siteRoutes(site).map((r) => r.fileId), ...(site.media || []).map((m) => m.fileId)];
+  await Promise.allSettled(files.map((id) => deleteFileRemote(id)));
   sites.delete(site.siteId);
   console.log(`🗑️  Site ${site.siteId} (${site.name}) apagado — congelado sem saldo há mais de ${FROZEN_DELETE_AFTER_DAYS} dia(s).`);
 }
 
-// Roda uma vez por dia: debita do saldo de cada usuário o custo dos sites
-// publicados nesse plano, congela quem não tem saldo suficiente, e apaga
-// quem está congelado há tempo demais. Best-effort — nunca lança, só loga.
-// Também grava um registro em billingHistory por usuário a cada rodada
-// (mesmo custo 0, plano free) pra alimentar a tela de consumo diário do
-// painel — sem isso o usuário não tem como ver POR QUE o saldo caiu.
-function addBillingHistoryEntry(userId, entry) {
-  const list = billingHistory.get(userId) || [];
-  list.push(entry);
-  // mantém só os últimos N dias
-  const cutoff = Date.now() - BILLING_HISTORY_MAX_DAYS * 24 * 60 * 60 * 1000;
-  const trimmed = list.filter((e) => new Date(e.date).getTime() >= cutoff);
-  billingHistory.set(userId, trimmed);
-}
-
-async function runDailyBilling() {
+let reaping = false;
+async function reapExpiredSites() {
+  if (reaping) return;
+  reaping = true;
   try {
-    let changed = false;
-    const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
-
-    for (const user of users.values()) {
-      const perDay = planPriceSolPerDay(user.plan);
-      const userSites = [...sites.values()].filter((s) => s.userId === user.userId);
-      const publishedSites = userSites.filter((s) => s.status !== 'frozen' && s.gatewayDomain);
-
-      if (perDay <= 0) {
-        // Plano free (ou inválido): nada a debitar, mas ainda registra o
-        // dia no histórico pra a linha do tempo do painel não ficar com buraco.
-        addBillingHistoryEntry(user.userId, {
-          date: today,
-          plan: user.plan || 'free',
-          sitesCount: publishedSites.length,
-          costSol: 0,
-          balanceAfter: +(user.balance || 0).toFixed(9),
-          status: 'ok'
-        });
-        continue;
-      }
-
-      if (publishedSites.length === 0) {
-        addBillingHistoryEntry(user.userId, {
-          date: today,
-          plan: user.plan,
-          sitesCount: 0,
-          costSol: 0,
-          balanceAfter: +(user.balance || 0).toFixed(9),
-          status: 'ok'
-        });
-        continue;
-      }
-
-      // Cobrança é por CONTA (assinatura do plano), não por site — o plano já
-      // limita quantos sites cabem via plan.maxSites. Antes multiplicava
-      // perDay pela quantidade de sites publicados, o que fazia o saldo de
-      // "1 mês" durar só balance / (perDay * nSites) dias em vez de 30.
-      const costToday = perDay;
-      if ((user.balance || 0) >= costToday) {
-        user.balance = +(user.balance - costToday).toFixed(9);
-        changed = true;
-        addBillingHistoryEntry(user.userId, {
-          date: today,
-          plan: user.plan,
-          sitesCount: publishedSites.length,
-          costSol: +costToday.toFixed(9),
-          balanceAfter: user.balance,
-          status: 'ok'
-        });
-        continue;
-      }
-
-      // Saldo insuficiente: zera o que tinha e congela todos os sites
-      // publicados desse usuário (pausa a exibição — ver sendSiteFile).
-      const balanceBefore = user.balance || 0;
-      user.balance = 0;
-      for (const site of publishedSites) {
-        site.status = 'frozen';
-        site.frozenAt = site.frozenAt || new Date().toISOString();
-        changed = true;
-        console.log(`🧊 Site ${site.siteId} (${site.name}) congelado — saldo insuficiente pra plano ${user.plan}.`);
-      }
-      addBillingHistoryEntry(user.userId, {
-        date: today,
-        plan: user.plan,
-        sitesCount: publishedSites.length,
-        costSol: +costToday.toFixed(9),
-        balanceAfter: 0,
-        // custo do dia era maior que o saldo (balanceBefore) que tinha: mostra
-        // no painel que o débito não foi feito integralmente, e sim que estourou.
-        status: balanceBefore > 0 ? 'insufficient_partial' : 'frozen'
-      });
+    for (const siteId of store.listExpiredSiteIds()) {
+      const site = sites.get(siteId);
+      if (site) await deleteSiteHard(site);
+      else store.db.prepare('DELETE FROM sites WHERE site_id = ?').run(siteId);
     }
-
-    // Sites já congelados há mais de FROZEN_DELETE_AFTER_DAYS: apaga.
-    const now = Date.now();
-    for (const site of [...sites.values()]) {
-      if (site.status !== 'frozen' || !site.frozenAt) continue;
-      const daysFrozen = (now - new Date(site.frozenAt).getTime()) / (24 * 60 * 60 * 1000);
-      if (daysFrozen >= FROZEN_DELETE_AFTER_DAYS) {
-        await deleteSiteHard(site);
-        changed = true;
-      }
-    }
-
-    saveDB(); // sempre salva: billingHistory muda toda rodada mesmo sem 'changed'
   } catch (err) {
-    console.error('[billing] runDailyBilling falhou:', err.message);
-  }
-}
-setInterval(runDailyBilling, BILLING_INTERVAL_MS);
-// Roda uma vez logo na subida do processo também, pra não depender de
-// esperar 24h pra pegar backlog (ex: server ficou horas fora do ar).
-setTimeout(runDailyBilling, 10_000);
-
-// Descongela um site assim que o usuário recarrega o saldo (chamado pelos
-// handlers de pagamento confirmado — Stripe/PIX/Solana — depois de creditar).
-function unfreezeSitesIfSolvent(userId) {
-  const user = findUserById(userId);
-  if (!user) return;
-  const perDay = planPriceSolPerDay(user.plan);
-  const frozenSites = [...sites.values()].filter((s) => s.userId === userId && s.status === 'frozen');
-  if (frozenSites.length === 0) return;
-  if (perDay > 0 && (user.balance || 0) < perDay * frozenSites.length) return; // ainda não dá pra cobrir nem 1 dia
-  for (const site of frozenSites) {
-    site.status = 'ready';
-    delete site.frozenAt;
-  }
-  saveDB();
+    console.error('[billing] reapExpiredSites falhou:', err.message);
+  } finally { reaping = false; }
 }
 
 // Storage de uploads temporário
@@ -480,7 +453,43 @@ const upload = multer({
 });
 
 // Middleware
-app.use(cors());
+// Atrás de nginx/Cloudflare o IP real vem em X-Forwarded-For: sem isso o rate limit veria o IP do proxy.
+// TRUST_PROXY=1 (um proxy na frente) é o padrão em produção; ajuste conforme sua infra.
+{
+  const tp = process.env.TRUST_PROXY ?? (IS_PROD ? '1' : 'false');
+  app.set('trust proxy', /^\d+$/.test(tp) ? Number(tp) : tp === 'true' ? true : tp === 'false' ? false : tp);
+}
+const isPlatformHost = makePlatformHostCheck({ publicBaseDomain: PUBLIC_BASE_DOMAIN, reservedSubdomains: RESERVED_SUBDOMAINS });
+const allowedOrigins = buildAllowedOrigins({ publicBaseDomain: PUBLIC_BASE_DOMAIN, clientUrl: CLIENT_URL, extra: process.env.CORS_ORIGINS, production: IS_PROD });
+const limiters = buildLimiters({ userKey });
+app.use(requestLogger());                                        // 1ª da fila: 403/429 de CORS e rate limit também entram no access log
+app.use(helmetMiddleware({ isPlatformHost, production: IS_PROD }));
+app.use(corsMiddleware({ allowedOrigins, isPlatformHost }));
+app.use(csrfGuard({ allowedOrigins, hasSessionCookies: (req) => sessions.hasSessionCookies(req) }));
+
+// ============ DENÚNCIA DO PLAYER (POST /report) ============
+// O botão "Denunciar" do player faz POST /report no domínio do site. O proxy abaixo só repassa GET, então o POST
+// precisa de rota própria — e vir ANTES do roteamento por site (senão cai no manifesto do site / no Lua).
+// Quem valida, limita por IP e guarda é o gateway (gateway/reports.js).
+app.post('/report', express.text({ type: () => true, limit: '8kb' }), async (req, res) => {
+  if (!GATEWAY_URL) return res.status(503).json({ ok: false, error: 'GATEWAY_URL não configurado no servidor.' });
+  try {
+    const up = await fetch(`${GATEWAY_URL.replace(/\/+$/, '')}/report`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain',
+        'X-Forwarded-For': String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(),
+        'X-Forwarded-Host': req.headers.host || '',
+      },
+      body: typeof req.body === 'string' ? req.body : '',
+      signal: AbortSignal.timeout(8000),
+    });
+    res.status(up.status).type('application/json').send(await up.text());
+  } catch (err) {
+    console.error('[proxy /report] erro ao encaminhar pro gateway:', err.message);
+    res.status(502).json({ ok: false, error: 'Falha ao encaminhar a denúncia.' });
+  }
+});
 
 // ============ PROXY GLOBAL /p2p/ e /raw/ (rotas do gateway, não de site) ============
 // Precisa vir ANTES do roteamento por subdomínio de sites logo abaixo.
@@ -493,8 +502,25 @@ app.use(cors());
 // sob outro domínio). O player caía silenciosamente pro fallback /raw, sem
 // nunca tentar WebRTC de verdade.
 app.use(async (req, res, next) => {
-  if (!(req.path.startsWith('/p2p/') || req.path.startsWith('/raw/'))) return next();
+  // /__vgl/* (bundle do player oficial: JS, CSS, pool de gateways, ponte do service worker) e /vagalun-sw.js são
+  // arquivos da PLATAFORMA, servidos pelo gateway para qualquer site. Sem isto, um site de Functions com rota
+  // '/*' (ex.: o Telão) mandava o pedido do player para o Lua, que respondia 404; o player não carregava e a
+  // página caía no <video controls> nativo (a barra de controles do Android/Chrome em vez do player Vagalun).
+  const isPlayerAsset = (req.path.startsWith('/__vgl/') || req.path === '/vagalun-sw.js') && (req.method === 'GET' || req.method === 'HEAD');
+  if (!(req.path.startsWith('/p2p/') || req.path.startsWith('/raw/') || isPlayerAsset)) return next();
   if (!GATEWAY_URL) return res.status(503).send('GATEWAY_URL não configurado no servidor.');
+
+  // Etapa A: arquivo comum (imagem etc.) conta no tráfego do plano do dono; vídeo/áudio não (entrega de vídeo é cobrada por minuto: ver delivery.js e o medidor do gateway).
+  let rawFileId = '';
+  if (!isPlayerAsset) { try { rawFileId = decodeURIComponent(req.path.replace(/^\/(?:raw|p2p)\//, '').split('/')[0] || ''); } catch { rawFileId = ''; } }
+  const rawOwner = (rawFileId && !videos.has(rawFileId)) ? findRouteOwner(rawFileId) : null;
+  const countRawTraffic = !!rawOwner && !isMediaRoute(rawOwner.route);
+  if (countRawTraffic) {
+    const ownerPlan = getPlan(findUserById(rawOwner.site.userId));
+    if ((rawOwner.site.trafficUsed || 0) >= ownerPlan.trafficMB * 1024 * 1024) {
+      return res.status(402).send('Limite de tráfego do plano atingido. O dono do site precisa fazer upgrade.');
+    }
+  }
 
   try {
     // Encaminha o Host original — o gateway resolve o arquivo pelo fileId
@@ -504,20 +530,73 @@ app.use(async (req, res, next) => {
       GATEWAY_URL,
       req.headers.host,
       req.path,
-      req.headers.range ? { Range: req.headers.range } : {}
+      {
+        ...(req.headers.range ? { Range: req.headers.range } : {}),
+        // sem isso o gateway vê SEMPRE o IP do hosting: os tetos por IP dos recibos (bilhetes, bytes) e o geo
+        // do espectador passariam a valer pra TODOS os espectadores juntos.
+        'X-Forwarded-For': String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(),
+      }
     );
 
     res.status(upstream.statusCode);
     if (upstream.headers['content-type']) res.setHeader('Content-Type', upstream.headers['content-type']);
     if (upstream.headers['content-range']) res.setHeader('Content-Range', upstream.headers['content-range']);
     if (upstream.headers['access-control-allow-origin']) res.setHeader('Access-Control-Allow-Origin', upstream.headers['access-control-allow-origin']);
+    if (isPlayerAsset) {
+      if (upstream.headers['cache-control']) res.setHeader('Cache-Control', upstream.headers['cache-control']);
+      if (upstream.headers['service-worker-allowed']) res.setHeader('Service-Worker-Allowed', upstream.headers['service-worker-allowed']);
+    }
     res.setHeader('Accept-Ranges', 'bytes');
     res.send(upstream.body);
+    if (countRawTraffic && upstream.statusCode < 400) {
+      rawOwner.site.trafficUsed = (rawOwner.site.trafficUsed || 0) + upstream.body.length;
+      scheduleTrafficSave();
+    }
   } catch (err) {
     console.error('[proxy /p2p|raw] erro ao encaminhar pro gateway:', err.message);
     res.status(502).send('Falha ao encaminhar pro gateway.');
   }
 });
+
+// ============ Vagalun Functions: repasse completo ao gateway ============
+// O caminho de arquivos estáticos (sendSiteFile) só faz GET e perde o corpo e o Authorization. Para as rotas de
+// backend do site (vagalun.toml), encaminhamos a requisição INTEIRA (método, corpo, cabeçalhos) ao gateway.
+async function proxyToGatewayFull(req, res, gatewayHost) {
+  if (!GATEWAY_URL) return res.status(503).json({ error: 'GATEWAY_URL não configurado no servidor.' });
+  const u = new URL(GATEWAY_URL);
+  const lib = u.protocol === 'https:' ? (await import('node:https')).default : http;
+  const drop = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'upgrade', 'transfer-encoding']);
+  const headers = {};
+  for (const [k, v] of Object.entries(req.headers)) if (!drop.has(k)) headers[k] = v;
+  // O código do cliente (Lua) NUNCA pode ver o cookie de sessão da plataforma; os cookies do próprio site dele passam.
+  const safeCookie = stripSessionCookies(req.headers.cookie);
+  if (safeCookie) headers.cookie = safeCookie; else delete headers.cookie;
+  headers['x-forwarded-for'] = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
+  // O gateway acha o pacote da função pelo domínio UUID (site.gatewayDomain), não pelo endereço escolhido.
+  if (gatewayHost) { headers['x-forwarded-host'] = req.headers.host || ''; headers.host = gatewayHost; }
+  const up = lib.request({ protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
+    method: req.method, path: req.originalUrl, headers, timeout: 30000 }, (r) => {
+    const out = { ...r.headers };
+    for (const k of drop) delete out[k];
+    res.writeHead(r.statusCode || 502, out);
+    r.pipe(res);
+  });
+  up.on('timeout', () => up.destroy(new Error('timeout')));
+  up.on('error', (e) => {
+    console.error('[proxy functions] erro:', e.message);
+    if (!res.headersSent) res.status(502).json({ error: 'Falha ao encaminhar ao gateway.' }); else res.end();
+  });
+  req.pipe(up);
+}
+
+// ============ Upload de mídia por token de site (Etapa B) ============
+// Precisa vir ANTES do roteamento por subdomínio e do repasse das funções: /_vl/* e /_m/* são da hospedagem.
+// As dependências vão num thunk porque sites/saveDB/etc. são declarados mais abaixo neste arquivo.
+registerSiteUploadRoutes(app, () => ({
+  sites, saveDB, getPlan, findUserById, authenticate,
+  uploadSingleFileToNodes, optimizeMediaFile, deleteFileRemote, fetchFromGatewayWithHost,
+  gatewayUrl: GATEWAY_URL, publicBaseDomain: PUBLIC_BASE_DOMAIN,
+}));
 
 // ============ ROTEAMENTO POR SUBDOMÍNIO (sites publicados) ============
 // Precisa vir ANTES de express.static('public') e de qualquer outra rota:
@@ -561,38 +640,75 @@ app.use(async (req, res, next) => {
     return;
   }
 
+  // Vagalun Functions: rotas de backend do site vão ao gateway com método, corpo e cabeçalhos
+  if (site.functions && Array.isArray(site.functions.routes)
+      && site.functions.routes.some((r) => (r.endsWith('/*') ? req.path.startsWith(r.slice(0, -1)) : req.path === r))) {
+    return proxyToGatewayFull(req, res, site.gatewayDomain);
+  }
+
   await sendSiteFile(req, res, site.siteId, req.path);
+});
+
+// ============ COBRANÇA DE ENTREGA DE VÍDEO (chamada só pelo gateway) ============
+// O gateway mede os bytes de vídeo entregues e manda o lote aqui. Quem converte em minutos (bitrate real do
+// vídeo) e debita o saldo do dono é o hosting — ver delivery.js. Token próprio, nunca o mesmo do admin;
+// sem HOSTING_INTERNAL_TOKEN a rota fica desligada (fail-closed).
+function internalTokenOk(req) {
+  const want = process.env.HOSTING_INTERNAL_TOKEN;
+  if (!want) return null;
+  const m = /^Bearer (.+)$/.exec(req.headers.authorization || '');
+  if (!m) return false;
+  const h = (v) => crypto.createHash('sha256').update(String(v)).digest();
+  return crypto.timingSafeEqual(h(m[1]), h(want));
+}
+app.post('/internal/delivery-charge', express.json({ limit: '1mb' }), (req, res) => {
+  const ok = internalTokenOk(req);
+  if (ok === null) return res.status(503).json({ error: 'HOSTING_INTERNAL_TOKEN não configurado no hosting.' });
+  if (!ok) return res.status(401).json({ error: 'não autorizado' });
+  try {
+    res.json(chargeDeliveryBatch({ store, batchId: req.body?.batchId, items: req.body?.items }));
+  } catch (e) {
+    if (e.status === 400) return res.status(400).json({ error: e.message });
+    console.error('[delivery-charge] falha:', e);
+    res.status(500).json({ error: 'falha ao cobrar entrega' });
+  }
 });
 
 // Stripe manda o corpo raw (não JSON já parseado) porque a verificação de
 // assinatura usa os bytes exatos — por isso essa rota precisa vir ANTES do
 // app.use(express.json()) global logo abaixo, senão o corpo já chega
 // parseado/alterado e a assinatura nunca bate.
-app.post('/api/billing/stripe/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+app.post('/api/billing/stripe/webhook', limiters.webhook, express.raw({ type: 'application/json' }), async (req, res) => {
   if (!process.env.STRIPE_SECRET_KEY) return res.status(400).send('Stripe não configurado.');
   try {
     const { default: Stripe } = await import('stripe');
     const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
+    if (!process.env.STRIPE_WEBHOOK_SECRET) {
+      console.error('[stripe] STRIPE_WEBHOOK_SECRET ausente: webhook recusado (sem ele qualquer pessoa poderia forjar pagamento).');
+      return res.status(400).send('Webhook não configurado.');
+    }
     let event;
-    if (process.env.STRIPE_WEBHOOK_SECRET) {
+    try {
       event = stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], process.env.STRIPE_WEBHOOK_SECRET);
-    } else {
-      // Sem STRIPE_WEBHOOK_SECRET configurado: aceita sem verificar
-      // assinatura (só pra testar em dev — configure a env em produção,
-      // senão qualquer um pode forjar uma confirmação de pagamento).
-      event = JSON.parse(req.body.toString('utf-8'));
+    } catch (e) {
+      return res.status(400).send('Assinatura inválida.');
     }
 
     if (event.type === 'checkout.session.completed') {
       const session = event.data.object;
       const userId = session.metadata?.userId;
       const amountUsd = Number(session.metadata?.amountUsd);
+      if (session.payment_status && session.payment_status !== 'paid') {
+        return res.json({ received: true }); // ainda não pago: o Stripe manda outro evento quando pagar
+      }
       const user = userId ? findUserById(userId) : null;
-      if (user && amountUsd > 0) {
-        user.balance = +((user.balance || 0) + amountUsd).toFixed(9);
-        saveDB();
-        console.log(`✅ [stripe] $${amountUsd} creditado pro usuário ${userId}`);
+      if (!user) {
+        console.error(`[stripe] evento ${event.id}: usuário ${userId} não existe; ignorado.`);
+      } else if (amountUsd > 0 && amountUsd <= 100000) {
+        // ref único por sessão: o Stripe reenvia eventos (retry) e isso NÃO pode creditar duas vezes.
+        const r = store.credit(userId, amountUsd, `stripe:${session.id}`);
+        console.log(r.applied ? `✅ [stripe] $${amountUsd} creditado pro usuário ${userId}` : `↩️ [stripe] sessão ${session.id} já creditada; ignorado.`);
       }
     }
     res.json({ received: true });
@@ -602,6 +718,7 @@ app.post('/api/billing/stripe/webhook', express.raw({ type: 'application/json' }
   }
 });
 
+app.use('/api', limiters.api);
 app.use(express.json());
 app.use(express.static('public'));
 
@@ -627,58 +744,56 @@ if (fs.existsSync(clientDistDir)) {
   });
 }
 
-// ============ PERSISTÊNCIA (arquivo JSON local) ============
+// ============ PERSISTÊNCIA (SQLite — store.js) ============
+// Antes: data/db.json reescrito inteiro a cada saveDB(); uma queda no meio corrompia usuários, saldos
+// e pagamentos. Agora: SQLite em modo WAL, migrações em migrations/*.sql, transações.
+// `users`, `sites` e `videos` continuam sendo Maps em memória (o resto do código não muda), mas cada
+// set()/delete() já grava no banco e saveDB() grava só o que mudou. Saldo, plano e status de congelamento
+// vivem no SQLite (user.balance, user.plan, site.status são espelhos do banco) porque o worker de
+// cobrança, em outro processo, também mexe neles.
 const dataDir = path.join(__dirname, 'data');
-const dbFile = path.join(dataDir, 'db.json');
 if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
-
-const users = new Map();
-const sites = new Map();
-const payments = new Map();
-// Vídeos estáticos (VOD) enviados pelo painel cdn-panel — separados dos
-// "sites" (que são pastas/zips publicados). fileId (do gateway) -> registro.
-const videos = new Map();
-// Histórico de cobrança diária por usuário: userId -> array de
-// { date (YYYY-MM-DD), plan, sitesCount, costSol, balanceAfter, status }.
-// Alimentado pelo runDailyBilling, usado pela tela de consumo diário do
-// painel (GET /api/billing/history). Mantém só os últimos 90 dias por
-// usuário pra não crescer pra sempre.
-const billingHistory = new Map();
-const BILLING_HISTORY_MAX_DAYS = 90;
-
-function loadDB() {
-  if (!fs.existsSync(dbFile)) return;
-  try {
-    const raw = JSON.parse(fs.readFileSync(dbFile, 'utf-8'));
-    (raw.users || []).forEach(([key, value]) => {
-      // Migração: contas criadas antes da verificação de e-mail existir não
-      // têm `emailVerified` gravado. Sem isso elas ficariam trancadas pra
-      // sempre no login assim que essa feature entra em produção.
-      if (value.emailVerified === undefined) value.emailVerified = true;
-      users.set(key, value);
-    });
-    (raw.sites || []).forEach(([key, value]) => sites.set(key, value));
-    (raw.videos || []).forEach(([key, value]) => videos.set(key, value));
-    (raw.payments || []).forEach(([key, value]) => payments.set(key, value));
-    (raw.billingHistory || []).forEach(([key, value]) => billingHistory.set(key, value));
-    console.log(`💾 Banco carregado: ${users.size} usuário(s), ${sites.size} site(s)`);
-  } catch (err) {
-    console.error('⚠️  Falha ao carregar data/db.json, começando vazio:', err.message);
-  }
-}
-
-function saveDB() {
-  const raw = {
-    users: [...users.entries()],
-    sites: [...sites.entries()],
-    videos: [...videos.entries()],
-    payments: [...payments.entries()],
-    billingHistory: [...billingHistory.entries()]
+const store = openStore({
+  file: process.env.HOSTING_DB_FILE || path.join(dataDir, 'hosting.sqlite'),
+  migrationsDir: path.join(__dirname, 'migrations'),
+});
+const { users, sites, videos } = store;
+// Quem enviou o quê (conta + IP + user-agent + horário). Falha aqui nunca derruba o upload.
+const insertUploadAudit = store.db.prepare('INSERT INTO upload_audit (ts, user_id, site_id, kind, file_name, size_bytes, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+function auditUpload(kind) {
+  return (req, _res, next) => {
+    try {
+      const files = req.files?.length ? req.files : (req.file ? [req.file] : [null]);
+      const siteId = String(req.params.siteId || (kind === 'video' ? videosSiteId(req.userId) : ''));
+      for (const f of files) {
+        insertUploadAudit.run(Date.now(), String(req.userId || ''), siteId, kind,
+          String(f?.originalname || '').slice(0, 300), f?.size ?? null, String(req.ip || '').slice(0, 64),
+          String(req.headers['user-agent'] || '').slice(0, 300));
+      }
+    } catch (e) { console.warn('[audit] não registrei o upload:', e.message); }
+    next();
   };
-  fs.writeFileSync(dbFile, JSON.stringify(raw, null, 2));
 }
-
-loadDB();
+const saveDB = () => store.save();
+if (fs.existsSync(path.join(dataDir, 'db.json'))) {
+  console.warn('[db] data/db.json (formato antigo) foi IGNORADO: o hosting agora usa data/hosting.sqlite. Pode apagar o db.json.');
+}
+// Tráfego do plano é MENSAL: zera quando vira o mês (antes nunca zerava, e o free acabava pra sempre).
+function resetTrafficIfNewMonth() {
+  const month = new Date().toISOString().slice(0, 7);
+  let n = 0;
+  for (const s of sites.values()) {
+    if (s.trafficPeriod !== month) { s.trafficPeriod = month; s.trafficUsed = 0; n++; }
+  }
+  if (n) { saveDB(); console.log(`[traffic] mês ${month}: contador de tráfego zerado em ${n} site(s).`); }
+}
+resetTrafficIfNewMonth();
+setInterval(resetTrafficIfNewMonth, 60 * 60 * 1000);
+setTimeout(reapExpiredSites, 15_000);
+setInterval(reapExpiredSites, 60_000);
+const DUMMY_HASH = bcrypt.hashSync('dummy-password-for-timing', 10); // login de e-mail inexistente gasta o mesmo tempo
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,255}$/;
+const normEmail = (e) => String(e ?? '').trim().toLowerCase();
 
 // ============ HELPERS ============
 function findUserById(userId) {
@@ -688,51 +803,63 @@ function findUserById(userId) {
   return null;
 }
 
-// Ativa um plano pago pro usuário após confirmação de pagamento
-function activatePlan(userId, plan) {
-  if (!PLANS[plan]) return false;
-  const user = findUserById(userId);
-  if (!user) return false;
-  user.plan = plan;
-  saveDB();
-  unfreezeSitesIfSolvent(userId);
-  console.log(`✅ Plano "${plan}" ativado para ${user.email}`);
-  return true;
-}
+// ============ SESSÃO (sessions.js): cookie httpOnly + refresh rotativo ============
+// Access token de 15 min e refresh de 7 dias de inatividade (teto 30), ambos em cookie httpOnly: o JavaScript da
+// página não lê nenhum dos dois. O JSON de login ainda devolve `token` (o access de 15 min) só para scripts/testes
+// que usam `Authorization: Bearer`; o painel React ignora e não guarda nada em localStorage.
+const COOKIE_SECURE = process.env.COOKIE_SECURE ? process.env.COOKIE_SECURE !== 'false' : IS_PROD;
+const sessions = createSessionManager({
+  store, jwtSecret: JWT_SECRET,
+  secureCookies: COOKIE_SECURE,
+  accessMinutes: Number(process.env.ACCESS_TOKEN_MINUTES) || 15,
+  idleDays: Number(process.env.SESSION_IDLE_DAYS) || 7,
+  maxDays: Number(process.env.SESSION_MAX_DAYS) || 30,
+  graceMs: (Number(process.env.REFRESH_GRACE_SECONDS) || 30) * 1000, // 2 abas renovando juntas não se derrubam
+  // JWT de 7 dias emitido antes desta versão continua valendo até vencer (no máximo 7 dias). Depois disso pode desligar: ALLOW_LEGACY_TOKENS=false
+  allowLegacyTokens: process.env.ALLOW_LEGACY_TOKENS !== 'false',
+  userExists: (userId) => !!findUserById(userId),
+});
+setInterval(() => { try { const n = store.sessionGc(); if (n) logger.info('sessões vencidas removidas', { n }); } catch (e) { logger.error('sessionGc falhou', e); } }, 60 * 60 * 1000).unref();
 
-function generateToken(userId) {
-  return jwt.sign({ userId }, JWT_SECRET, { expiresIn: '7d' });
-}
-
-function verifyToken(token) {
-  try {
-    return jwt.verify(token, JWT_SECRET);
-  } catch {
-    return null;
-  }
+// Chave do rate limit: usuário logado (mesmo antes do `authenticate` rodar) ou, na falta, o IP.
+function userKey(req) {
+  const who = sessions.resolve(req);
+  return who?.userId ? `u:${who.userId}` : `ip:${req.ip}`;
 }
 
 const authenticate = (req, res, next) => {
-  const token = req.headers.authorization?.split(' ')[1];
-  if (!token) return res.status(401).json({ error: 'No token' });
-  
-  const decoded = verifyToken(token);
-  if (!decoded) return res.status(401).json({ error: 'Invalid token' });
-  
-  req.userId = decoded.userId;
+  const who = sessions.resolve(req);
+  if (!who) return res.status(401).json({ error: 'Invalid token' });
+  req.userId = who.userId;
+  req.sessionId = who.sid;
   next();
 };
 
+// ============ ADMIN (lista no .env: ADMIN_EMAILS=a@x.com,b@y.com) ============
+const ADMIN_EMAILS = new Set((process.env.ADMIN_EMAILS || '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean));
+const userIsAdmin = (userId) => {
+  for (const u of users.values()) if (u.userId === userId) return ADMIN_EMAILS.has(String(u.email || '').toLowerCase());
+  return false;
+};
+const requireAdmin = (req, res, next) => (userIsAdmin(req.userId) ? next() : res.status(403).json({ error: 'Acesso restrito a administradores.' }));
+
 // ============ AUTH ROUTES ============
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', limiters.register, async (req, res) => {
   try {
-    const { email, password, name } = req.body;
-    
+    const email = normEmail(req.body?.email);
+    const { password, name } = req.body || {};
+    if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'E-mail inválido.' });
+    if (typeof password !== 'string' || password.length < 8 || password.length > 200) {
+      return res.status(400).json({ error: 'A senha precisa ter de 8 a 200 caracteres.' });
+    }
     if (users.has(email)) {
       return res.status(400).json({ error: 'Email already exists' });
     }
     
     const hashedPassword = await bcrypt.hash(password, 10);
+    if (users.has(email)) { // outra requisição pode ter criado a mesma conta enquanto o bcrypt rodava
+      return res.status(400).json({ error: 'Email already exists' });
+    }
     const userId = uuidv4();
     const verifyToken = crypto.randomBytes(32).toString('hex');
 
@@ -765,14 +892,13 @@ app.post('/api/auth/register', async (req, res) => {
       });
     }
 
-    const token = generateToken(userId);
-    res.json({ token, userId });
+    res.json({ ...sessions.issue(res, userId), userId });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-app.get('/api/auth/verify-email', async (req, res) => {
+app.get('/api/auth/verify-email', limiters.emailFlow, async (req, res) => {
   try {
     const { token } = req.query;
     if (!token) return res.status(400).json({ error: 'Token ausente' });
@@ -787,16 +913,16 @@ app.get('/api/auth/verify-email', async (req, res) => {
     matched.verifyToken = null;
     saveDB();
 
-    const sessionToken = generateToken(matched.userId);
-    res.json({ success: true, token: sessionToken, userId: matched.userId });
+    const s = sessions.issue(res, matched.userId);
+    res.json({ success: true, token: s.token, expiresIn: s.expiresIn, userId: matched.userId });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-app.post('/api/auth/resend-verification', async (req, res) => {
+app.post('/api/auth/resend-verification', limiters.emailFlow, async (req, res) => {
   try {
-    const { email } = req.body;
+    const email = normEmail(req.body?.email);
     const user = users.get(email);
     // Não revela se o e-mail existe ou não (evita enumeração de contas).
     if (!user || user.emailVerified) {
@@ -812,11 +938,13 @@ app.post('/api/auth/resend-verification', async (req, res) => {
   }
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', limiters.login, limiters.loginEmail, async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const email = normEmail(req.body?.email);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const user = users.get(email);
     
+    if (!user) await bcrypt.compare(password, DUMMY_HASH);
     if (!user || !await bcrypt.compare(password, user.password)) {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
@@ -828,11 +956,36 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
     
-    const token = generateToken(user.userId);
-    res.json({ token, userId: user.userId });
+    res.json({ ...sessions.issue(res, user.userId), userId: user.userId });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
+});
+
+// Renova o access token usando o cookie de refresh (o painel chama sozinho quando uma requisição volta 401).
+app.post('/api/auth/refresh', limiters.refresh, (req, res) => {
+  const r = sessions.refresh(req, res);
+  if (!r.ok) return res.status(401).json({ error: 'Sessão expirada. Entre novamente.', reason: r.reason });
+  res.json({ token: r.token, expiresIn: r.expiresIn, userId: r.userId });
+});
+
+// Sair: revoga a sessão no banco (não só apaga o cookie) — o access token que sobrou deixa de valer na hora.
+app.post('/api/auth/logout', (req, res) => {
+  sessions.logout(req, res);
+  res.json({ success: true });
+});
+
+// Sair de TODOS os dispositivos (útil se suspeitar de roubo de sessão).
+app.post('/api/auth/logout-all', authenticate, (req, res) => {
+  res.json({ success: true, revoked: sessions.logoutAll(req.userId, res) });
+});
+
+// Migração única: o painel antigo guardava um JWT de 7 dias no localStorage. O painel novo troca esse token por uma
+// sessão em cookie (que não vive além do que o token antigo viveria) e apaga o localStorage.
+app.post('/api/auth/exchange', limiters.refresh, (req, res) => {
+  const r = sessions.exchangeLegacy(req, res);
+  if (!r.ok) return res.status(401).json({ error: 'Token antigo inválido ou migração desativada.', reason: r.reason });
+  res.json({ token: r.token, expiresIn: r.expiresIn, userId: r.userId });
 });
 
 app.get('/api/auth/me', authenticate, (req, res) => {
@@ -847,16 +1000,48 @@ app.get('/api/auth/me', authenticate, (req, res) => {
   if (!user) return res.status(404).json({ error: 'User not found' });
   
   const { password, verifyToken, ...safe } = user;
-  res.json(safe);
+  res.json({ ...safe, isAdmin: ADMIN_EMAILS.has(String(user.email || '').toLowerCase()) });
 });
+
+// ============ MONITOR DE NÓS (admin) ============
+// O painel NÃO conhece o token do signaling: chama estas rotas (login + admin) e o
+// hosting fala com o signaling usando SIGNALING_ADMIN_TOKEN, que fica só no .env do servidor.
+function signalingHttpBase() {
+  if (process.env.SIGNALING_HTTP_URL) return process.env.SIGNALING_HTTP_URL.replace(/\/$/, '');
+  if (GATEWAY_RELAY_URL) return GATEWAY_RELAY_URL.replace(/^ws/, 'http').replace(/\/$/, '');
+  return null;
+}
+async function signalingAdminGet(pathAndQuery, res) {
+  const base = signalingHttpBase();
+  if (!base) return res.status(503).json({ error: 'Signaling não configurado (SIGNALING_HTTP_URL ou GATEWAY_RELAY_URL).' });
+  try {
+    const headers = SIGNALING_ADMIN_TOKEN ? { 'X-Admin-Token': SIGNALING_ADMIN_TOKEN } : {};
+    const r = await fetch(base + pathAndQuery, { headers, signal: AbortSignal.timeout(8000) });
+    // 401 do signaling = token do .env do hosting errado: vira 502 para não ser confundido com falta de login/permissão do usuário
+    if (r.status === 401) return res.status(502).json({ error: 'Hosting sem permissão no signaling (confira SIGNALING_ADMIN_TOKEN no .env do hosting).' });
+    const body = await r.json().catch(() => ({}));
+    return res.status(r.status).json(body);
+  } catch (e) {
+    return res.status(502).json({ error: 'Não foi possível falar com o signaling.' });
+  }
+}
+app.get('/api/admin/nodes', authenticate, requireAdmin, (req, res) => signalingAdminGet('/nodes', res));
+app.get('/api/admin/nodes/history', authenticate, requireAdmin, (req, res) => {
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 500);
+  return signalingAdminGet('/nodes/history?limit=' + limit, res);
+});
+app.get('/api/admin/nodes/stats', authenticate, requireAdmin, (req, res) => signalingAdminGet('/nodes/stats', res));
 
 // ============ CONSTRUTOR DE SITES COM IA (aiGenerate.js) ============
 // /api/generate, /api/generate/publish e /drafts/:id. Fica ANTES das rotas
 // catch-all (/:siteId, /:siteId/*) lá embaixo, senão /drafts/x/ seria lido como site.
+// A geração com IA custa dinheiro por chamada: limite por usuário.
+app.use('/api/generate', limiters.ai);
 registerGenerateRoutes(app, {
   authenticate, sites, saveDB, findUserById, getPlan, uuidv4,
   sitesDir, draftsDir: path.join(__dirname, 'drafts'),
   publishToGateway, publicBaseDomain: PUBLIC_BASE_DOMAIN,
+  resolveSiteDomain, mediaBytesOf,
 });
 
 // ============ SITES ROUTES ============
@@ -881,16 +1066,22 @@ app.post('/api/sites', authenticate, (req, res) => {
     // painel já mostra o endereço final/real (ex: siteId.vagalun.shop) em
     // vez do placeholder "plataforma.local" que nunca resolve pra nada.
     const defaultDomain = `${siteId}.${PUBLIC_BASE_DOMAIN}`;
+    let chosenDomain = defaultDomain;
+    if (domain && String(domain).trim()) {
+      const r = resolveSiteDomain(domain, null);
+      if (r.error) return res.status(r.status).json({ error: r.error });
+      chosenDomain = r.domain;
+    }
 
     sites.set(siteId, {
       siteId,
       userId: req.userId,
       name,
-      domain: domain || defaultDomain,
+      domain: chosenDomain,
       status: 'ready',
       storageUsed: 0,
       trafficUsed: 0,
-      url: `https://${domain || defaultDomain}`,
+      url: `https://${chosenDomain}`,
       createdAt: new Date(),
       files: []
     });
@@ -934,7 +1125,7 @@ app.delete('/api/sites/:siteId', authenticate, async (req, res) => {
     // Apaga cada arquivo publicado no(s) nó(s) do gateway (best-effort —
     // se um nó estiver offline não trava o resto da exclusão).
     const routes = siteRoutes(site);
-    await Promise.allSettled(routes.map((r) => deleteFileRemote(r.fileId)));
+    await Promise.allSettled([...routes.map((r) => r.fileId), ...(site.media || []).map((m) => m.fileId)].map((id) => deleteFileRemote(id)));
 
     // Apaga a pasta local do site (fonte usada antes de publicar/preview).
     try {
@@ -956,7 +1147,7 @@ app.delete('/api/sites/:siteId', authenticate, async (req, res) => {
 });
 
 // ============ UPLOAD & DEPLOY ============
-app.post('/api/sites/:siteId/upload', authenticate, upload.single('file'), async (req, res) => {
+app.post('/api/sites/:siteId/upload', authenticate, limiters.upload, upload.single('file'), auditUpload('zip'), async (req, res) => {
   try {
     const site = sites.get(req.params.siteId);
     
@@ -983,10 +1174,38 @@ app.post('/api/sites/:siteId/upload', authenticate, upload.single('file'), async
     const siteDir = path.join(sitesDir, req.params.siteId);
     const oldSiteBytes = fs.existsSync(siteDir) ? getDirSize(siteDir) : 0;
     
-    // Extrair ZIP
-    fs.createReadStream(req.file.path)
-      .pipe(unzipper.Extract({ path: siteDir }))
-      .on('close', async () => {
+    // Extração SEGURA (safeZip.js): valida todas as entradas antes de gravar, bloqueia "../", caminho
+    // absoluto, symlink e zip bomb, e conta os bytes REAIS descompactados (não confia no tamanho
+    // declarado no ZIP). O teto é o que ainda cabe no plano: o disco nunca enche além disso.
+    if (!looksLikeZip(req.file.path)) {
+      fs.rmSync(req.file.path, { force: true });
+      return res.status(400).json({ error: 'O arquivo enviado não é um .zip válido.' });
+    }
+    const otherBytesBefore = [...sites.values()]
+      .filter(s => s.userId === req.userId && s.siteId !== req.params.siteId)
+      .reduce((sum, s) => sum + (s.storageUsed || 0), 0);
+    const budgetBytes = Math.max(0, limitBytes - otherBytesBefore - mediaBytesOf(site));
+    fs.rmSync(siteDir, { recursive: true, force: true }); // a pasta de estágio sempre começa vazia
+    try {
+      await extractZipToDir(req.file.path, siteDir, { maxTotalBytes: Math.min(budgetBytes, ZIP_MAX_UNCOMPRESSED_BYTES) });
+    } catch (zerr) {
+      fs.rmSync(req.file.path, { force: true });
+      fs.mkdirSync(siteDir, { recursive: true });
+      if (zerr instanceof ZipSafetyError) {
+        const overPlan = zerr.code === 'TOTAL_TOO_BIG' && budgetBytes < ZIP_MAX_UNCOMPRESSED_BYTES;
+        console.warn(`[upload] zip rejeitado (site ${req.params.siteId}, user ${req.userId}): ${zerr.code}`);
+        return res.status(overPlan ? 402 : zerr.status).json({
+          error: overPlan
+            ? `Esse deploy descompactado passaria do limite de ${plan.storageMB} MB do plano ${plan.name}. Faça upgrade em /billing ou reduza o tamanho do site.`
+            : zerr.message,
+          code: zerr.code,
+        });
+      }
+      console.error('[upload] falha ao extrair zip:', zerr.message);
+      return res.status(500).json({ error: 'Falha ao extrair o ZIP.' });
+    }
+    {
+      {
         // Se o zip veio com tudo dentro de uma única pasta (comum ao
         // compactar pelo Windows/Mac), "desembrulha" pra raiz do site
         function flattenIfWrapped(dir) {
@@ -1008,6 +1227,21 @@ app.post('/api/sites/:siteId/upload', authenticate, upload.single('file'), async
           }
         }
         flattenIfWrapped(siteDir);
+
+        // Vagalun Functions: zip com vagalun.toml = site + backend Lua. O backend (fn/) vai pro gateway
+        // como pacote privado; fn/ e vagalun.toml saem da pasta pra NUNCA serem publicados como arquivo estático.
+        let fnBundle = null;
+        if (fs.existsSync(path.join(siteDir, 'vagalun.toml'))) {
+          const packed = packFunctions(siteDir);
+          if (!packed.ok) {
+            fs.rmSync(siteDir, { recursive: true, force: true });
+            fs.mkdirSync(siteDir, { recursive: true });
+            fs.rmSync(req.file.path, { force: true });
+            return res.status(400).json({ error: `vagalun.toml/fn inválido: ${packed.error}` });
+          }
+          fnBundle = packed;
+          prepareStaticRoot(siteDir, packed.manifest);
+        }
 
         // Otimiza toda mídia do site UMA VEZ aqui, antes de calcular
         // tamanho/publicar pros nós: vídeo ganha +faststart, áudio perde
@@ -1044,7 +1278,7 @@ app.post('/api/sites/:siteId/upload', authenticate, upload.single('file'), async
           .filter(s => s.userId === req.userId && s.siteId !== req.params.siteId)
           .reduce((sum, s) => sum + (s.storageUsed || 0), 0);
 
-        if (otherSitesBytes + bytes > limitBytes) {
+        if (otherSitesBytes + bytes + mediaBytesOf(site) > limitBytes) {
           // Estourou o plano: desfaz o deploy
           fs.rmSync(siteDir, { recursive: true, force: true });
           fs.mkdirSync(siteDir, { recursive: true });
@@ -1068,8 +1302,16 @@ app.post('/api/sites/:siteId/upload', authenticate, upload.single('file'), async
         try {
           const result = await publishToGateway(req.params.siteId, siteDir);
           site.gatewayDomain = result.domain;
-          site.storageUsed = bytes;
+          site.storageUsed = bytes + mediaBytesOf(site);
           site.files = req.file.originalname;
+          if (fnBundle) {
+            const dep = await postAdmin(GATEWAY_URL, GATEWAY_ADMIN_TOKEN, '/admin/functions/deploy', {
+              domain: result.domain, siteId: req.params.siteId, manifest: fnBundle.manifest, files: fnBundle.files,
+            });
+            site.functions = { version: dep.version, hash: dep.hash, routes: Object.entries(fnBundle.manifest.routes || {}).filter(([, t]) => t === 'fn').map(([p]) => p) };
+          } else {
+            delete site.functions;
+          }
           saveDB();
 
           // Publicado nos nós com sucesso: a pasta local era só um estágio
@@ -1100,10 +1342,8 @@ app.post('/api/sites/:siteId/upload', authenticate, upload.single('file'), async
             error: `Falha ao publicar nos nós: ${err.message}. O deploy foi cancelado — confira se o gateway (sever/gateway) e os nós/celulares estão no ar.`
           });
         }
-      })
-      .on('error', (err) => {
-        res.status(500).json({ error: `Extract failed: ${err.message}` });
-      });
+      }
+    }
       
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -1266,7 +1506,7 @@ app.put('/api/sites/:siteId/files/content', authenticate, async (req, res) => {
 // Upload de um arquivo avulso (qualquer tipo) pra uma pasta do site — sobe
 // direto pros nós a partir do arquivo temporário do multer (nunca grava em
 // hosting/sites/<id>).
-app.post('/api/sites/:siteId/files/upload', authenticate, upload.single('file'), async (req, res) => {
+app.post('/api/sites/:siteId/files/upload', authenticate, limiters.upload, upload.single('file'), auditUpload('file'), async (req, res) => {
   let tempPath = req.file?.path;
   try {
     const site = assertOwnsSite(req, res);
@@ -1323,9 +1563,9 @@ app.post('/api/sites/:siteId/files/upload', authenticate, upload.single('file'),
   }
 });
 
-// Descompactar um .zip: lê do temp do multer em memória (unzipper.Open.buffer),
+// Descompactar um .zip: lê do temp do multer em memória (safeZip.openSafeZip),
 // sobe cada entrada direto pros nós — nunca grava a árvore extraída em disco.
-app.post('/api/sites/:siteId/files/extract', authenticate, async (req, res) => {
+app.post('/api/sites/:siteId/files/extract', authenticate, limiters.upload, async (req, res) => {
   try {
     const site = assertOwnsSite(req, res);
     if (!site) return;
@@ -1339,28 +1579,34 @@ app.post('/api/sites/:siteId/files/extract', authenticate, async (req, res) => {
 
     const gwOpts = await resolveGatewayConfig();
     const zipBuf = await fetchFileFromGateway(zipRoute.fileId, gwOpts);
-    const zip = await unzipper.Open.buffer(zipBuf);
-    const fileEntries = zip.files.filter((f) => f.type === 'File');
-    if (fileEntries.length === 0) return res.status(400).json({ error: 'Zip vazio ou sem arquivos' });
-
     const user = findUserById(req.userId);
     const plan = getPlan(user);
     const limitBytes = plan.storageMB * 1024 * 1024;
     const otherSitesBytes = [...sites.values()]
       .filter(s => s.userId === req.userId && s.siteId !== req.params.siteId)
       .reduce((sum, s) => sum + (s.storageUsed || 0), 0);
-    const extractedBytes = fileEntries.reduce((sum, f) => sum + (f.uncompressedSize || 0), 0);
-    if (otherSitesBytes + (site.storageUsed || 0) + extractedBytes > limitBytes) {
-      return res.status(402).json({
-        error: `Descompactar esse zip passaria do limite de ${plan.storageMB} MB do plano ${plan.name}.`
+    const budgetBytes = Math.max(0, limitBytes - otherSitesBytes - (site.storageUsed || 0));
+
+    // Valida tudo (caminhos, symlink, zip bomb, limites) antes de subir qualquer arquivo pros nós.
+    let zip;
+    try {
+      zip = await openSafeZip({ buffer: zipBuf }, { maxTotalBytes: Math.min(budgetBytes, ZIP_MAX_UNCOMPRESSED_BYTES) });
+    } catch (zerr) {
+      if (!(zerr instanceof ZipSafetyError)) throw zerr;
+      const overPlan = zerr.code === 'TOTAL_TOO_BIG' && budgetBytes < ZIP_MAX_UNCOMPRESSED_BYTES;
+      return res.status(overPlan ? 402 : zerr.status).json({
+        error: overPlan ? `Descompactar esse zip passaria do limite de ${plan.storageMB} MB do plano ${plan.name}.` : zerr.message,
+        code: zerr.code,
       });
     }
+    const fileEntries = zip.entries;
+    if (fileEntries.length === 0) return res.status(400).json({ error: 'Zip vazio ou sem arquivos' });
 
     const targets = await resolvePublishTargets(gwOpts);
     const newRoutes = [];
     try {
       for (const entry of fileEntries) {
-        let buf = await entry.buffer();
+        let buf = await entry.readBuffer(); // conta os bytes reais; aborta se passar do declarado/limite
         // vídeo de dentro do zip também precisa virar MP4 fragmentado (só vídeo:
         // imagem/áudio ficam intactos pra não quebrar referências no HTML do site)
         buf = await optimizeVideoBuffer(buf, entry.path);
@@ -1384,7 +1630,7 @@ app.post('/api/sites/:siteId/files/extract', authenticate, async (req, res) => {
       res.status(502).json({ error: `Falha ao publicar os arquivos extraídos nos nós: ${err.message}` });
     }
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(error instanceof ZipSafetyError ? error.status : 400).json({ error: error.message });
   }
 });
 
@@ -1516,7 +1762,19 @@ app.post('/api/sites/:siteId/domain', authenticate, async (req, res) => {
 
   const { domain } = req.body;
   if (!domain || typeof domain !== 'string') return res.status(400).json({ error: 'Informe o domínio' });
-  const clean = domain.trim().toLowerCase();
+  const parsed = parseDomainInput(domain);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  if (domainTaken(parsed.domain, site.siteId)) {
+    return res.status(409).json({ error: `O endereço ${parsed.domain} já está em uso. Escolha outro.` });
+  }
+  if (parsed.kind === 'sub') {
+    // subdomínio da própria plataforma (pato.vagalun.shop): a zona é nossa, não precisa de verificação de DNS
+    site.domain = parsed.domain;
+    site.url = `https://${parsed.domain}`;
+    saveDB();
+    return res.json({ success: true, site });
+  }
+  const clean = parsed.domain;
 
   const verificationToken = `vagalun-verify=${site.siteId}`;
   const [txts, cnames] = await Promise.all([dnsResolveTxt(clean), dnsResolveCname(clean)]);
@@ -1531,10 +1789,22 @@ app.post('/api/sites/:siteId/domain', authenticate, async (req, res) => {
     });
   }
 
+  if (domainTaken(clean, site.siteId)) { // o DNS demorou: confere de novo antes de gravar
+    return res.status(409).json({ error: `O endereço ${clean} já está em uso. Escolha outro.` });
+  }
   site.domain = clean;
   site.url = `https://${clean}`;
   saveDB();
   res.json({ success: true, site });
+});
+
+// Painel: "esse nome está livre?" (GET /api/domains/check?name=pato[&siteId=<do próprio site>])
+app.get('/api/domains/check', authenticate, (req, res) => {
+  const own = sites.get(String(req.query.siteId || ''));
+  const except = own && own.userId === req.userId ? own.siteId : null;
+  const r = resolveSiteDomain(req.query.name, except);
+  if (r.error) return res.json({ available: false, reason: r.error });
+  res.json({ available: true, domain: r.domain, needsDns: r.kind === 'custom' });
 });
 
 // ============ ANÚNCIOS (o dono do site configura a própria tag VAST) ============
@@ -1568,30 +1838,59 @@ app.post('/api/sites/:siteId/ads', authenticate, (req, res) => {
     : { enabled: false };
 
   saveDB();
-  res.json({ success: true, adsConfig: site.adsConfig });
+  // O anúncio é gravado no HTML na hora de PUBLICAR (injectP2pPlayer): site já no ar só passa a exibir depois de um novo deploy.
+  res.json({ success: true, adsConfig: site.adsConfig, needsRepublish: !!(site.adsConfig?.enabled && site.gatewayDomain) });
 });
 
-import { Connection, PublicKey, Keypair, LAMPORTS_PER_SOL } from '@solana/web3.js';
+import { Keypair } from '@solana/web3.js';
 
 app.get('/api/billing/plans', async (req, res) => {
-  const usdRate = await getBrlToUsdRate();
-  res.json({ plans: PLANS, brlToUsdRate: usdRate });
+  let solUsd = null;
+  try { solUsd = await solFeed.getSolUsd(); } catch { /* só informativo: o painel mostra o SOL exato ao gerar o QR */ }
+  res.json({ plans: PLANS, currency: 'USD', solUsd });
 });
 
-// Consumo diário do usuário: histórico de débito (billingHistory) +
+// Troca de plano usando o SALDO em USD (cobrança diária = preço/30). Não deixa entrar num plano
+// menor que o uso atual (sites e armazenamento).
+app.post('/api/billing/plan', authenticate, limiters.billing, (req, res) => {
+  const key = String(req.body?.plan || '');
+  const plan = PLANS[key];
+  if (!plan) return res.status(400).json({ error: 'Plano inválido' });
+  const mine = [...sites.values()].filter((x) => x.userId === req.userId);
+  const usedBytes = mine.reduce((n, x) => n + (x.storageUsed || 0), 0);
+  if (mine.length > plan.maxSites) {
+    return res.status(409).json({ error: `Você tem ${mine.length} site(s); o plano ${plan.name} permite ${plan.maxSites}. Apague sites antes de mudar.` });
+  }
+  if (usedBytes > plan.storageMB * 1024 * 1024) {
+    return res.status(409).json({ error: `Seu armazenamento atual passa do limite de ${plan.storageMB} MB do plano ${plan.name}.` });
+  }
+  const r = store.changePlan(req.userId, key);
+  if (!r.ok && r.reason === 'INSUFFICIENT_BALANCE') {
+    return res.status(402).json({ error: `Saldo insuficiente: o plano ${plan.name} custa US$ ${plan.priceUsd}/mês (US$ ${r.neededUsd.toFixed(4)}/dia). Recarregue primeiro.` });
+  }
+  if (!r.ok) return res.status(400).json({ error: 'Não foi possível trocar de plano.' });
+  res.json({ success: true, plan: r.plan, balance: findUserById(req.userId)?.balance || 0 });
+});
+
+// Consumo diário do usuário: histórico de débito (tabela billing_history) +
 // quanto falta pro saldo zerar no ritmo atual, pra tela de consumo do painel.
 // Overview mínimo — vídeos/minutos ainda não são rastreados (upload de
 // vídeo estático ainda não foi implementado), mas o saldo já é real.
-app.get('/api/overview', authenticate, (req, res) => {
+app.get('/api/overview', authenticate, async (req, res) => {
   const user = findUserById(req.userId);
   if (!user) return res.status(404).json({ error: 'User not found' });
   const myVideos = [...videos.values()].filter((v) => v.userId === user.userId);
   const minutesDeliveredTotal = myVideos.reduce((sum, v) => sum + (v.minutesDelivered || 0), 0);
+  // Celulares online agora (signaling, sem nós de infra). null = signaling não configurado/fora do ar.
+  let nodesOnline = null;
+  if (GATEWAY_RELAY_URL) {
+    try { nodesOnline = (await getOnlineRelayNodeIds()).length; } catch { nodesOnline = null; }
+  }
   res.json({
     videosCount: myVideos.length,
     minutesDeliveredTotal: Math.round(minutesDeliveredTotal),
     balance: user.balance || 0,
-    nodesOnline: null, // preenchido quando o signaling (GATEWAY_RELAY_URL) estiver ligado aqui também
+    nodesOnline,
   });
 });
 
@@ -1616,7 +1915,7 @@ function videosSiteId(userId) {
   return `vid-${userId}`;
 }
 
-app.post('/api/videos/upload', authenticate, upload.array('video'), async (req, res) => {
+app.post('/api/videos/upload', authenticate, limiters.upload, upload.array('video'), auditUpload('video'), async (req, res) => {
   const user = findUserById(req.userId);
   if (!user) return res.status(404).json({ error: 'User not found' });
 
@@ -1707,13 +2006,10 @@ app.get('/api/billing/history', authenticate, (req, res) => {
   if (!user) return res.status(404).json({ error: 'User not found' });
 
   const days = Math.min(Number(req.query.days) || 30, BILLING_HISTORY_MAX_DAYS);
-  const history = (billingHistory.get(user.userId) || [])
-    .slice()
-    .sort((a, b) => a.date.localeCompare(b.date))
-    .slice(-days);
+  const history = store.getBillingHistory(user.userId, days);
 
   const plan = getPlan(user);
-  const perDay = planPriceSolPerDay(user.plan);
+  const perDay = planPriceUsdPerDay(user.plan);
   const publishedSites = [...sites.values()].filter(
     (s) => s.userId === user.userId && s.status !== 'frozen' && s.gatewayDomain
   );
@@ -1726,15 +2022,15 @@ app.get('/api/billing/history', authenticate, (req, res) => {
     plan: user.plan || 'free',
     planName: plan.name,
     balance: user.balance || 0,
-    costPerDaySol: +costToday.toFixed(9),
+    costPerDayUsd: +costToday.toFixed(9),
     publishedSites: publishedSites.length,
     daysUntilEmpty, // null = sem custo diário (free); número = estimativa no ritmo de hoje
     history: history.map((h) => ({
       ...h,
       method: h.method || 'saldo',
       desc: h.desc || `plano ${h.plan || 'free'} · ${h.sitesCount ?? 0} site(s)`,
-      value: h.value || `-${Number(h.costSol || 0).toFixed(4)}`,
-    })), // [{date, plan, sitesCount, costSol, balanceAfter, status, method, desc, value}]
+      value: h.value || `-${Number(h.costUsd || 0).toFixed(4)}`,
+    })), // [{date, plan, sitesCount, costUsd, balanceAfter, status, method, desc, value}]
   });
 });
 
@@ -1759,73 +2055,55 @@ app.get('/api/billing/methods', authenticate, (req, res) => {
     solana: !!SOLANA_TREASURY_WALLET,
   });
 });
-const solanaConnection = new Connection(SOLANA_RPC_URL, 'confirmed');
+// Checagem sob demanda (botão "já paguei"). A varredura dos pendentes roda no worker; as duas são
+// seguras juntas porque a confirmação é uma transação atômica (store.completeSolanaPayment).
+const solana = createSolanaVerifier({ store, rpcUrl: SOLANA_RPC_URL });
 
-app.post('/api/billing/solana', authenticate, async (req, res) => {
+// Cria um pedido de pagamento em SOL para `amountUsd` (cotação travada no pedido).
+async function createSolanaOrder({ userId, amountUsd, plan, memo }) {
+  const solUsd = await solFeed.getSolUsd();
+  const solanaAmount = usdToSol(amountUsd, solUsd);
+  const paymentId = uuidv4();
+  // Reference do Solana Pay: chave pública de verdade (conta read-only na transação); é por ela que
+  // achamos a tx on-chain depois. A chave privada é descartada.
+  const reference = Keypair.generate().publicKey.toBase58();
+  const solanaPayUri = `solana:${SOLANA_TREASURY_WALLET}?amount=${solanaAmount}&reference=${reference}` +
+    `&label=Hospedagem&message=${encodeURIComponent(memo)}`;
+  const qrCodeImage = await QRCode.toDataURL(solanaPayUri, { width: 300, margin: 1 });
+  store.createPayment({
+    id: paymentId, userId, method: 'solana',
+    amountUsd,            // o que será creditado no saldo (USD)
+    solUsdRate: solUsd,   // cotação travada neste pedido
+    solanaAmount,         // o que a pessoa paga (SOL)
+    plan: plan || null,   // se vier, ativa o plano junto com o crédito
+    reference, recipient: SOLANA_TREASURY_WALLET, status: 'pending', createdAt: new Date(), signature: null,
+  });
+  return { paymentId, amountUsd, solanaAmount, solUsdRate: solUsd, recipientWallet: SOLANA_TREASURY_WALLET, reference, qrCodeImage,
+    message: 'Escaneie no Phantom, Solflare ou outra wallet Solana' };
+}
+
+// Comprar um plano pagando em SOL: paga o preço mensal (USD) em SOL; credita US$ no saldo e ativa o plano.
+app.post('/api/billing/solana', authenticate, limiters.billing, async (req, res) => {
   try {
-    const { plan } = req.body;
+    const plan = String(req.body?.plan || '');
     if (!PLANS[plan]) return res.status(400).json({ error: 'Plano inválido' });
     if (plan === 'free') return res.status(400).json({ error: 'O plano Free não requer pagamento.' });
-
-    const amountBRL = PLANS[plan].price;
-    const solanaAmount = +(amountBRL / SOL_BRL_RATE).toFixed(6);
-    const paymentId = uuidv4();
-
-    // Reference conforme spec do Solana Pay: precisa ser uma chave pública
-    // de verdade (não um uuid) — é incluída como conta read-only não-signer
-    // na transação, e é isso que usamos depois pra achar a tx on-chain via
-    // getSignaturesForAddress. Descartamos a chave privada, só a pública
-    // importa aqui.
-    const reference = Keypair.generate().publicKey.toBase58();
-
-    const solanaPayUri = `solana:${SOLANA_TREASURY_WALLET}` +
-      `?amount=${solanaAmount}&reference=${reference}` +
-      `&label=Hospedagem&message=Upgrade%20plano%20${plan}`;
-    const qrCodeImage = await QRCode.toDataURL(solanaPayUri, { width: 300, margin: 1 });
-
-    payments.set(paymentId, {
-      id: paymentId,
-      userId: req.userId,
-      method: 'solana',
-      amountBRL,
-      solanaAmount,
-      plan,
-      reference,
-      recipient: SOLANA_TREASURY_WALLET,
-      status: 'pending',
-      createdAt: new Date(),
-      signature: null
-    });
-    saveDB();
-
-    res.json({
-      paymentId,
-      solanaAmount,
-      recipientWallet: SOLANA_TREASURY_WALLET,
-      reference,
-      qrCodeImage,
-      message: 'Escaneie no Phantom, Solflare ou outra wallet Solana'
-    });
+    res.json(await createSolanaOrder({ userId: req.userId, amountUsd: PLANS[plan].priceUsd, plan, memo: `Plano ${plan}` }));
   } catch (error) {
+    if (priceError(res, error)) return;
     console.error('❌ Erro no pagamento Solana:', error);
     res.status(500).json({ error: error.message });
   }
 });
 
-// Recarga de saldo "avulsa": mesmo fluxo do checkout de plano, mas sem
-// vincular a nenhum plano — só soma R$ ao saldo (que a cobrança diária vai
-// consumindo aos poucos). Existia só a opção de comprar um plano; sem isso
-// quem já está no plano certo mas ficou com saldo baixo não tinha como
-// recarregar sem "comprar" o plano de novo.
-app.post('/api/billing/stripe/checkout', authenticate, async (req, res) => {
+app.post('/api/billing/stripe/checkout', authenticate, limiters.billing, async (req, res) => {
   if (!process.env.STRIPE_SECRET_KEY) {
     return res.status(400).json({ error: 'Stripe não configurado neste ambiente.' });
   }
   try {
-    const amountUsd = Number(req.body?.amountUsd);
-    if (!amountUsd || amountUsd <= 0) {
-      return res.status(400).json({ error: 'Informe um valor de recarga válido.' });
-    }
+    const v = validRechargeUsd(req.body?.amountUsd);
+    if (v.error) return res.status(400).json({ error: v.error });
+    const amountUsd = v.value;
     const { default: Stripe } = await import('stripe');
     const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
     const session = await stripe.checkout.sessions.create({
@@ -1850,171 +2128,32 @@ app.post('/api/billing/stripe/checkout', authenticate, async (req, res) => {
   }
 });
 
-app.post('/api/billing/solana/recharge', authenticate, async (req, res) => {
+// Recarga em SOL: a pessoa escolhe o valor em USD; o saldo creditado é esse USD.
+app.post('/api/billing/solana/recharge', authenticate, limiters.billing, async (req, res) => {
   try {
-    const amountUsd = Number(req.body?.amountUsd);
-    if (!amountUsd || amountUsd <= 0) {
-      return res.status(400).json({ error: 'Informe um valor de recarga válido.' });
-    }
-    const brlUsdRate = await getBrlToUsdRate(); // 1 BRL = brlUsdRate USD
-    const amountBRL = amountUsd / brlUsdRate;
-    if (amountBRL > 100000) {
-      return res.status(400).json({ error: 'Valor de recarga muito alto.' });
-    }
-
-    const solanaAmount = +(amountBRL / SOL_BRL_RATE).toFixed(6);
-    const paymentId = uuidv4();
-    const reference = Keypair.generate().publicKey.toBase58();
-
-    const solanaPayUri = `solana:${SOLANA_TREASURY_WALLET}` +
-      `?amount=${solanaAmount}&reference=${reference}` +
-      `&label=Hospedagem&message=Recarga%20de%20saldo`;
-    const qrCodeImage = await QRCode.toDataURL(solanaPayUri, { width: 300, margin: 1 });
-
-    payments.set(paymentId, {
-      id: paymentId,
-      userId: req.userId,
-      method: 'solana',
-      amountBRL,
-      amountUsd, // usado na confirmação pra creditar em USD, não no valor bruto de SOL pago
-      solanaAmount,
-      plan: null, // recarga não muda o plano, só o saldo
-      reference,
-      recipient: SOLANA_TREASURY_WALLET,
-      status: 'pending',
-      createdAt: new Date(),
-      signature: null
-    });
-    saveDB();
-
-    res.json({
-      paymentId,
-      solanaAmount,
-      recipientWallet: SOLANA_TREASURY_WALLET,
-      reference,
-      qrCodeImage,
-      message: 'Escaneie no Phantom, Solflare ou outra wallet Solana'
-    });
+    const v = validRechargeUsd(req.body?.amountUsd);
+    if (v.error) return res.status(400).json({ error: v.error });
+    res.json(await createSolanaOrder({ userId: req.userId, amountUsd: v.value, plan: null, memo: 'Recarga de saldo' }));
   } catch (error) {
+    if (priceError(res, error)) return;
     console.error('❌ Erro na recarga Solana:', error);
     res.status(500).json({ error: error.message });
   }
 });
 
-// Verificação real on-chain: procura, pela reference key, uma transação
-// confirmada que pagou o valor certo pro treasury wallet. Sem isso não
-// ativamos plano nenhum — é a única fonte de verdade, não tem confirmação
-// manual/simulada.
-//
-// Extraída da rota GET pra ser reaproveitada pelo poller interno do
-// servidor (ver reconcileSolanaPayments logo abaixo): a checagem não pode
-// depender só do navegador ficar com a aba aberta chamando o endpoint —
-// se a aba fechar ou o polling do cliente morrer no primeiro erro de rede,
-// o pagamento fica em 'pending' pra sempre mesmo já tendo confirmado on-chain.
-// Retorna o payment atualizado (com confirmed: true/false).
-async function checkAndConfirmSolanaPayment(payment) {
-  if (payment.status === 'completed') {
-    return { ...payment, confirmed: true };
-  }
-
-  const referenceKey = new PublicKey(payment.reference);
-  const sigs = await solanaConnection.getSignaturesForAddress(referenceKey, { limit: 10 });
-
-  for (const sigInfo of sigs) {
-    if (sigInfo.err) continue;
-    const tx = await solanaConnection.getParsedTransaction(sigInfo.signature, {
-      maxSupportedTransactionVersion: 0
-    });
-    if (!tx || !tx.meta || tx.meta.err) continue;
-
-    const treasuryIndex = tx.transaction.message.accountKeys.findIndex(
-      (k) => k.pubkey.toBase58() === payment.recipient
-    );
-    if (treasuryIndex === -1) continue;
-
-    const paidLamports = tx.meta.postBalances[treasuryIndex] - tx.meta.preBalances[treasuryIndex];
-    const paidSol = paidLamports / LAMPORTS_PER_SOL;
-    // Tolerância pequena por causa de arredondamento de ponto flutuante.
-    if (paidSol + 1e-6 < payment.solanaAmount) continue;
-
-    payment.status = 'completed';
-    payment.signature = sigInfo.signature;
-    payment.confirmedAt = new Date();
-    const user = findUserById(payment.userId);
-    if (user) {
-      // Recarga (cdn-panel, "1 crédito = $1"): credita o valor em USD que o
-      // usuário efetivamente pagou, não o número bruto de SOL da transação
-      // (que é uma fração pequena — creditar isso direto fazia $20 virarem
-      // centavos no saldo).
-      // Pagamento de plano de hospedagem (sem amountUsd): mantém o
-      // comportamento antigo, balance em unidades de SOL mesmo (é o que
-      // runDailyBilling debita todo dia via costSol).
-      const credit = payment.amountUsd != null ? payment.amountUsd : paidSol;
-      user.balance = +((user.balance || 0) + credit).toFixed(9);
-    }
-    if (payment.plan) activatePlan(payment.userId, payment.plan);
-    saveDB();
-    return { ...payment, confirmed: true };
-  }
-
-  return { ...payment, confirmed: false };
-}
-
-app.get('/api/billing/solana/:paymentId', authenticate, async (req, res) => {
+app.get('/api/billing/solana/:paymentId', authenticate, limiters.billingPoll, async (req, res) => {
   try {
-    const payment = payments.get(req.params.paymentId);
+    const payment = store.getPayment(req.params.paymentId);
     if (!payment || payment.userId !== req.userId) {
       return res.status(404).json({ error: 'Pagamento não encontrado' });
     }
-    const result = await checkAndConfirmSolanaPayment(payment);
+    const result = await solana.checkAndConfirm(payment);
     res.json(result);
   } catch (error) {
     console.error('❌ Erro ao verificar pagamento Solana:', error);
     res.status(500).json({ error: error.message });
   }
 });
-
-// ============ RECONCILIAÇÃO INTERNA DE PAGAMENTOS SOLANA ============
-// Roda dentro do próprio processo do servidor, sem depender do navegador:
-// varre os pagamentos 'pending' periodicamente e confirma/ativa o plano
-// assim que achar a transação on-chain. Isso cobre o caso do usuário pagar
-// e fechar a aba, ou o polling do frontend morrer num erro de rede — o
-// plano acaba sendo ativado de qualquer jeito, só que via servidor.
-const SOLANA_RECONCILE_INTERVAL_MS = Number(process.env.SOLANA_RECONCILE_INTERVAL_MS || 20000);
-const SOLANA_PENDING_MAX_AGE_MS = 24 * 60 * 60 * 1000; // não fica checando pagamento pendente com mais de 1 dia
-
-async function reconcileSolanaPayments() {
-  const now = Date.now();
-  const pending = [...payments.values()].filter((p) =>
-    p.method === 'solana' &&
-    p.status === 'pending' &&
-    (now - new Date(p.createdAt).getTime()) < SOLANA_PENDING_MAX_AGE_MS
-  );
-  for (const payment of pending) {
-    try {
-      const result = await checkAndConfirmSolanaPayment(payment);
-      if (result.confirmed) {
-        console.log(`✅ [reconcile] pagamento ${payment.id} confirmado on-chain, plano ${payment.plan} ativado (user ${payment.userId})`);
-      }
-    } catch (error) {
-      // Um erro de RPC num pagamento não pode travar a checagem dos outros,
-      // nem derrubar o loop — só loga e tenta esse pagamento de novo no
-      // próximo ciclo.
-      console.error(`⚠️ [reconcile] falha ao checar pagamento ${payment.id}:`, error.message);
-    }
-    // Pequeno espaçamento entre chamadas pra não estourar rate limit do
-    // RPC público de devnet quando houver vários pagamentos pendentes.
-    await new Promise((r) => setTimeout(r, 500));
-  }
-}
-
-setInterval(() => {
-  reconcileSolanaPayments().catch((error) => {
-    console.error('⚠️ [reconcile] erro inesperado no ciclo de reconciliação:', error.message);
-  });
-}, SOLANA_RECONCILE_INTERVAL_MS);
-
-
 
 // ============ STORAGE & TRAFFIC MONITORING ============
 app.get('/api/usage', authenticate, (req, res) => {
@@ -2045,37 +2184,6 @@ app.get('/api/usage', authenticate, (req, res) => {
     balance: user?.balance || 0,
     status: (totalStorage > storageLimitBytes || totalTraffic > trafficLimitBytes) ? 'limited' : 'ok'
   });
-});
-
-// ============ LIVE STREAMING (push URL assinada via signaling) ============
-const LIVE_PUSH_SECRET = process.env.LIVE_PUSH_SECRET; // mesmo valor do signaling
-const SIGNALING_URL = process.env.SIGNALING_URL || 'https://signal.vagalun.shop';
-
-app.post('/api/live/start', authenticate, async (req, res) => {
-  const { streamPath } = req.body;
-  if (!streamPath || !streamPath.startsWith('/live/')) {
-    return res.status(400).json({ ok: false, error: 'streamPath inválido' });
-  }
-  if (!LIVE_PUSH_SECRET) {
-    return res.status(503).json({ ok: false, error: 'LIVE_PUSH_SECRET não configurado no hosting' });
-  }
-
-  const exp = Math.floor(Date.now() / 1000) + 300; // 5min, dentro da janela de 10min aceita
-  const sig = crypto.createHmac('sha256', LIVE_PUSH_SECRET)
-    .update(`${streamPath}:${exp}`)
-    .digest('hex');
-
-  try {
-    const upstream = await fetch(`${SIGNALING_URL}/live/push-url`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ streamPath, exp, sig }),
-    });
-    const data = await upstream.json();
-    return res.status(upstream.status).json(data);
-  } catch (err) {
-    return res.status(502).json({ ok: false, error: 'falha ao contatar signaling: ' + err.message });
-  }
 });
 
 // ============ SERVE STATIC SITES (sempre via gateway/rede de nós) ============
@@ -2131,7 +2239,7 @@ async function sendSiteFile(req, res, siteId, relativePath) {
   if (site.status === 'frozen') {
     // Saldo insuficiente pra cobrir o dia — pausa a exibição sem apagar
     // nada (os shards continuam publicados nos nós). Some de vez só depois
-    // de FROZEN_DELETE_AFTER_DAYS sem saldo (ver runDailyBilling).
+    // de FROZEN_DELETE_AFTER_DAYS sem saldo (ver billing.js / worker.js).
     return res.status(402).send(
       'Este site está temporariamente pausado por falta de saldo. ' +
       'O dono precisa recarregar o saldo em SOL para reativar.'
@@ -2182,6 +2290,22 @@ async function sendSiteFile(req, res, siteId, relativePath) {
   }
 } // Fim da função sendSiteFile
 
+// ============ HEALTH CHECK ============
+app.get('/health', (req, res) => {
+  try {
+    store.db.prepare('SELECT 1').get();
+    // lastBillingPeriod parado há mais de 1 dia = o worker de cobrança não está rodando.
+    const last = store.db.prepare('SELECT MAX(period) AS p FROM billing_history').get().p;
+    // lastBackupAt: o worker grava a cada backup off-site bem-sucedido (null = nunca ou backup não configurado). Só informativo:
+    // backup falhando NÃO derruba o /health (senão o orquestrador reiniciaria o servidor sem adiantar nada).
+    const bk = store.getJobState('backup');
+    res.json({ status: 'ok', uptime: process.uptime(), db: 'sqlite', lastBillingPeriod: last || null, lastBackupAt: bk?.last_ok_at ? new Date(bk.last_ok_at).toISOString() : null });
+  } catch (e) {
+    res.status(503).json({ status: 'degraded', db: 'error' });
+  }
+});
+// (antes ficava DEPOIS das rotas /:siteId e nunca era alcançada: o catch-all respondia "Site não encontrado")
+
 // 1. Rota para a raiz do site (ex: http://localhost:3000/00720fdb-750d-420a-a014-51322cbbb021)
 app.get('/:siteId', async (req, res) => {
   await sendSiteFile(req, res, req.params.siteId, '/');
@@ -2193,18 +2317,19 @@ app.get('/:siteId/*', async (req, res) => {
   const relativePath = req.params[0] || (Array.isArray(req.params.splat) ? req.params.splat.join('/') : req.params.splat);
   await sendSiteFile(req, res, req.params.siteId, relativePath);
 });
-// ============ HEALTH CHECK ============
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok', uptime: process.uptime() });
-});
-
 const PORT = process.env.PORT || 3000;
 checkFfmpeg(); // avisa no log se faltar ffmpeg (senão o vídeo sobe sem fragmentar em silêncio)
-app.listen(PORT, () => {
-  console.log(`
-🚀 Hosting Platform Server
-📡 Running on http://localhost:${PORT}
-🔴 Design: Red & Minimal
-💰 Payments: Solana (devnet)
-  `);
+app.use(errorLogger());                       // handler final: loga o erro com reqId e responde JSON (sem vazar stack)
+const server = app.listen(PORT, () => {
+  logger.info('Hosting Platform Server no ar', { port: Number(PORT), env: process.env.NODE_ENV || 'development', sessionSecureFlag: COOKIE_SECURE, solanaNetwork: process.env.SOLANA_NETWORK || 'devnet' });
 });
+
+// Encerramento limpo: grava o que estiver pendente (ex.: contadores de tráfego) e fecha o SQLite.
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    console.log(`[hosting] ${sig}: encerrando...`);
+    server.close();
+    try { store.save(); store.close(); } catch (e) { console.error('[hosting] erro ao fechar o banco:', e.message); }
+    process.exit(0);
+  });
+}

@@ -11,7 +11,7 @@ function createHostingClient({ url = process.env.HOSTING_URL, token = process.en
         headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
         body: JSON.stringify({ batchId, items }),
       });
-      if (!res.ok) throw new Error(`hosting respondeu ${res.status}`);
+      if (!res.ok) throw Object.assign(new Error(`hosting respondeu ${res.status}`), { status: res.status });
       return res.json();
     },
   };

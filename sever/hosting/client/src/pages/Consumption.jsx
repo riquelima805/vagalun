@@ -56,34 +56,28 @@ function Consumption({ token }) {
 
   if (loading) {
     return (
-      <main className="consumption">
-        <div className="consumption-loading">
-          <div className="loading-spinner"></div>
-          <span>{t('consumption.loading')}</span>
-        </div>
-      </main>
+      <div className="consumption-loading">
+        <div className="loading-spinner"></div>
+        <span>{t('consumption.loading')}</span>
+      </div>
     )
   }
 
   if (error || !data) {
     return (
-      <main className="consumption">
-        <div className="consumption-error card">
-          <AlertTriangle size={22} />
-          <p>{error || t('consumption.error.noData')}</p>
-        </div>
-      </main>
+      <div className="consumption-error card">
+        <AlertTriangle size={22} />
+        <p>{error || t('consumption.error.noData')}</p>
+      </div>
     )
   }
 
   const history = [...(data.history || [])].reverse() // mais recente primeiro
-  const maxCost = Math.max(...history.map((h) => h.costSol), data.costPerDaySol, 0.000001)
-  const totalSpent30d = history.reduce((sum, h) => sum + (h.costSol || 0), 0)
+  const maxCost = Math.max(...history.map((h) => h.costUsd), data.costPerDayUsd, 0.000001)
+  const totalSpent30d = history.reduce((sum, h) => sum + (h.costUsd || 0), 0)
 
   return (
-    <main className="consumption">
-      <div className="consumption-container">
-
+    <div>
         <div className="consumption-header">
           <div>
             <h1>{t('consumption.title')}</h1>
@@ -103,7 +97,7 @@ function Consumption({ token }) {
             <div className="summary-icon"><Wallet size={19} /></div>
             <div>
               <span>{t('consumption.availableBalance')}</span>
-              <strong>{(data.balance || 0).toFixed(6)} SOL</strong>
+              <strong>${(data.balance || 0).toFixed(4)}</strong>
             </div>
           </div>
 
@@ -111,7 +105,7 @@ function Consumption({ token }) {
             <div className="summary-icon"><TrendingDown size={19} /></div>
             <div>
               <span>{t('consumption.costToday')}</span>
-              <strong>{data.costPerDaySol.toFixed(6)} SOL</strong>
+              <strong>${data.costPerDayUsd.toFixed(4)}</strong>
             </div>
           </div>
 
@@ -133,7 +127,7 @@ function Consumption({ token }) {
             <div className="summary-icon"><Wallet size={19} /></div>
             <div>
               <span>{t('consumption.spent30d')}</span>
-              <strong>{totalSpent30d.toFixed(6)} SOL</strong>
+              <strong>${totalSpent30d.toFixed(4)}</strong>
             </div>
           </div>
 
@@ -168,10 +162,10 @@ function Consumption({ token }) {
           ) : (
             <div className="consumption-chart">
               {[...history].reverse().map((h) => (
-                <div className="chart-bar-wrap" key={h.date} title={`${h.date}: ${h.costSol.toFixed(6)} SOL`}>
+                <div className="chart-bar-wrap" key={h.date} title={`${h.date}: $${h.costUsd.toFixed(4)}`}>
                   <div
                     className={`chart-bar ${h.status !== 'ok' ? 'chart-bar-alert' : ''}`}
-                    style={{ height: `${Math.max((h.costSol / maxCost) * 100, h.costSol > 0 ? 4 : 1)}%` }}
+                    style={{ height: `${Math.max((h.costUsd / maxCost) * 100, h.costUsd > 0 ? 4 : 1)}%` }}
                   ></div>
                   <span className="chart-bar-label">{h.date.slice(5)}</span>
                 </div>
@@ -212,8 +206,8 @@ function Consumption({ token }) {
                         <td>{new Date(h.date + 'T00:00:00').toLocaleDateString(lang === 'en' ? 'en-US' : 'pt-BR')}</td>
                         <td className="cell-plan">{h.plan}</td>
                         <td>{h.sitesCount}</td>
-                        <td>{h.costSol > 0 ? `${h.costSol.toFixed(6)} SOL` : '—'}</td>
-                        <td>{h.balanceAfter.toFixed(6)} SOL</td>
+                        <td>{h.costUsd > 0 ? `$${h.costUsd.toFixed(4)}` : '—'}</td>
+                        <td>${h.balanceAfter.toFixed(4)}</td>
                         <td>
                           <span className={`consumption-badge tone-${st.tone}`}>
                             {st.tone === 'danger' ? <Snowflake size={13} /> : st.tone === 'ok' ? <CheckCircle2 size={13} /> : <AlertTriangle size={13} />}
@@ -228,9 +222,7 @@ function Consumption({ token }) {
             </div>
           )}
         </div>
-
-      </div>
-    </main>
+    </div>
   )
 }
 

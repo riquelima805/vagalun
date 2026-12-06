@@ -1,0 +1,6 @@
+
+data/*.sqlite*
+data/backups/
+data/site-keys.json
+data/db.json
+node_modules/

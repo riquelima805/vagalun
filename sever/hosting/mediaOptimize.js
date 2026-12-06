@@ -326,4 +326,3 @@ export async function checkFfmpeg() {
 }
 
 export const _internal = { classify, extOf };
-

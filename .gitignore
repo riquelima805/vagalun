@@ -1,0 +1,54 @@
+# --- Segredos (nunca versionar) ---
+.env
+.env.*
+!.env.example
+!.env.exemplo
+*.keystore
+*.jks
+keystore.properties
+local.properties
+site-keys.json
+**/data/functions-secrets.json
+**/data/functions-gateway-key.json
+admin.json
+
+# --- Dados de execução e backups ---
+**/data/*.json
+**/data/.lock
+**/data/*.corrupt
+sever/hosting/uploads/
+sever/hosting/sites/
+sever/hosting/drafts/
+sever/gateway/backups/
+sever/gateway/gateway-data.json
+sever/points-ledger.json
+sever/epochs/
+*.corrupt
+*.log
+
+# --- Cópias e remendos antigos (o Git guarda o histórico) ---
+*.bak
+*.bak-*
+*.orig
+*.rej
+fix_*.py
+patch_*.py
+
+# --- Dependências e builds ---
+node_modules/
+dist/
+build/
+.gradle/
+.idea/
+*.apk
+*.aab
+.DS_Store
+Thumbs.db
+
+# --- Adicionado após revisão de segredos ---
+*.env
+!*.env.example
+**/data/evidence/
+sever/gateway/data/
+node\ pc\ app/data/
+**/data/*.sqlite*

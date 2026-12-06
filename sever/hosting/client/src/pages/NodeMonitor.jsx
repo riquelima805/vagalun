@@ -11,11 +11,10 @@ import {
 import { useTranslation } from '../i18n/LanguageContext'
 import './NodeMonitor.css'
 
-// URL base do signaling server (sever/server.js) — é um processo/porta
-// SEPARADO do painel/hosting (ex: ws://signal.vagalun.shop, porta 8787).
-// Configurável via .env do client: VITE_SIGNALING_HTTP_URL.
-const SIGNALING_HTTP_URL = import.meta.env.VITE_SIGNALING_HTTP_URL || 'http://localhost:8787'
-const ADMIN_TOKEN = import.meta.env.VITE_SIGNALING_ADMIN_TOKEN || ''
+// Os dados vêm do hosting (/api/admin/nodes*), que exige login de ADMIN. O token do
+// signaling fica só no .env do servidor; nada de segredo neste bundle.
+// Sessão = cookie httpOnly (anexado pelo navegador); nada de token em localStorage.
+const authHeaders = () => ({})
 
 function formatDuration(sec) {
   const s = Number(sec || 0)
@@ -40,22 +39,22 @@ function NodeMonitor() {
     return () => clearInterval(interval)
   }, [])
 
-  const headers = ADMIN_TOKEN ? { 'X-Admin-Token': ADMIN_TOKEN } : {}
+  const headers = authHeaders()
 
   const fetchAll = async () => {
     setError('')
     try {
       const [nodesRes, historyRes, statsRes] = await Promise.all([
-        axios.get(`${SIGNALING_HTTP_URL}/nodes`, { headers }),
-        axios.get(`${SIGNALING_HTTP_URL}/nodes/history?limit=50`, { headers }),
-        axios.get(`${SIGNALING_HTTP_URL}/nodes/stats`, { headers })
+        axios.get('/api/admin/nodes', { headers }),
+        axios.get('/api/admin/nodes/history?limit=50', { headers }),
+        axios.get('/api/admin/nodes/stats', { headers })
       ])
       setActive(nodesRes.data.active || [])
       setHistory(historyRes.data.history || [])
       setStats(statsRes.data)
     } catch (err) {
       setError(
-        err.response?.status === 401
+        [401, 403].includes(err.response?.status)
           ? t('nodes.error.unauthorized')
           : t('nodes.error.connection')
       )
@@ -65,9 +64,7 @@ function NodeMonitor() {
   }
 
   return (
-    <main className="node-monitor">
-      <div className="node-monitor-container">
-
+    <div>
         <div className="node-monitor-header">
           <div>
             <h1>{t('nodes.title')}</h1>
@@ -207,9 +204,7 @@ function NodeMonitor() {
             </div>
           </>
         )}
-
-      </div>
-    </main>
+    </div>
   )
 }
 

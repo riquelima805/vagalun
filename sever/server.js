@@ -1,3 +1,5 @@
+
+require('./loadEnv').load([require('path').join(__dirname, '.env')], { tag: 'signaling' });
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -10,26 +12,35 @@ const points = require('./points');
 const { createReferral } = require('./referral');
 const proofPoints = require('./proofPoints');
 const geoip = require('geoip-lite');
-const nodeCapacity = require('./nodeCapacity');
 const { handleEpochRoutes } = require('./epochApi');
 
-
+// Nota: TLS deste server (VPS) é resolvido por domínio fixo + reverse
+// proxy/cert normal (fora deste arquivo). O TODO(tls-node) pendente é do
+// lado do PC node (index.js), que serve HTTP público sem
+// domínio fixo — ver comentário lá.
 const PORT = process.env.PORT || 8787;
 const ADMIN_TOKEN = process.env.SIGNALING_ADMIN_TOKEN || null;
 
-
-const rateBuckets = new Map(); 
+// ============ RATE LIMIT BÁSICO (endpoints públicos) ============
+// probe-turn/probe-tcp, heartbeat e o `signal` do WebSocket são acessíveis
+// sem login nenhum (por design — é assim que celular/nó de PC descobrem e
+// negociam WebRTC). Sem limite, dá pra: floodar a VPS de probes UDP/TCP
+// (amplificação/gasto de banda), spammar o directory de heartbeats, ou
+// floodar `signal` pra travar o peer alvo. Implementação simples de janela
+// deslizante em memória por chave (IP, ou IP+nodeId pro signal) — dá conta
+// do recado sem precisar de Redis pra um single-process como este.
+const rateBuckets = new Map(); // key -> array de timestamps (ms) das últimas requisições
 function rateLimited(key, limit, windowMs) {
   const now = Date.now();
   let arr = rateBuckets.get(key);
   if (!arr) { arr = []; rateBuckets.set(key, arr); }
- 
+  // remove entradas fora da janela
   while (arr.length && now - arr[0] > windowMs) arr.shift();
-  if (arr.length >= limit) return true; 
+  if (arr.length >= limit) return true; // estourou o limite
   arr.push(now);
   return false;
 }
-
+// limpeza periódica pra não vazar memória com IPs que só apareceram uma vez
 setInterval(() => {
   const now = Date.now();
   for (const [key, arr] of rateBuckets) {
@@ -53,17 +64,52 @@ function rateLimitResponse(res) {
   res.end(JSON.stringify({ ok: false, error: 'rate limit excedido, tenta de novo em alguns segundos' }));
 }
 
-
+// ============ NÓS DE INFRAESTRUTURA (gateway/publisher) ============
+// gateway-1 (sever/gateway/content.js) e hosting-platform-<timestamp>
+// (hosting/gateway-client/publish.cjs) se registram aqui só pra poder
+// mandar `relay` DIRETO a um nodeId específico (celular real) — eles não
+// são peers de verdade, não sabem responder handshake WebRTC (signal),
+// e não devem aparecer na descoberta de peers de ninguém. Sem esse
+// filtro, cada registro/desconexão de infra vira peer_joined/peer_left
+// pra TODOS os celulares reais conectados, que tentam negociar WebRTC
+// com eles e ficam travando em timeout à toa (era a causa do bug
+// "timeout esperando resposta de gateway-1").
 const INFRA_NODE_IDS = new Set(
   (process.env.GATEWAY_RELAY_NODE_ID || 'gateway-1').split(',').map((s) => s.trim()).filter(Boolean)
 );
-
+// FIX: "viewer-*" entrou aqui junto com gateway/publisher/hosting-platform.
+// É o nodeId que o navegador do VISITANTE do vídeo usa (vagalun-player.iife.js,
+// gerado por sessão, sem wallet) pra trocar 'signal' (offer/answer/ICE) com o
+// celular via WebRTC. Sem essa exceção, dois problemas em cascata:
+//  1) o anti-hijack de 'register' (verifyAndBindOwnership, mais abaixo) exigia
+//     assinatura Ed25519 de um visitante anônimo, que nunca manda pubkey/sig —
+//     rejeitava com 'register_unauthorized', o player nunca trata esse erro e
+//     segue tentando negociar mesmo assim; como selfNodeId nunca fica setado
+//     no servidor pra essa conexão, o 'signal' (offer) nunca chega no celular,
+//     o player estoura timeout e cai no fallback HTTP — pra 100% dos
+//     visitantes, sempre. Era exatamente o bug "P2P nunca conecta" reportado.
+//  2) mesmo só resolvendo (1) à parte, sem incluir viewer aqui em
+//     isInfraNodeId ele ainda apareceria na lista 'peers'/'peer_joined' pra
+//     celulares reais (ver case 'register' e MainActivity.onPeerList/
+//     onPeerJoined no app) — que tentariam abrir handshake WebRTC com o
+//     navegador do visitante à toa, achando que é mais um peer de
+//     armazenamento. Colocando no mesmo balde de infra resolve os dois de
+//     uma vez, com a mesma lógica que já existe pra gateway/publisher.
 function isInfraNodeId(nodeId) {
- 
+  // "browser-*" é o mesmo caso de "viewer-*": visitante anônimo do app
+  // Android (BrowserActivity.kt gera "browser-"+random), sem wallet, que
+  // nunca manda pubkey/sig no register — sofria o mesmo register_unauthorized
+  // e caía pro fallback CDN pra 100% das visitas.
   return INFRA_NODE_IDS.has(nodeId) || nodeId.startsWith('publisher-') || nodeId.startsWith('hosting-platform-') || nodeId.startsWith('gateway-') || nodeId.startsWith('viewer-') || nodeId.startsWith('browser-');
 }
 
-
+// ============ MONITORAMENTO DE NÓS ============
+// O registry original só guardava Map<nodeId, ws> — quando o celular
+// desconectava, a informação sumia na hora (sem histórico, sem uptime,
+// sem "quantos nós já passaram pela rede"). Agora guardamos:
+//  - connectedAt por nó ativo (pra calcular uptime em tempo real)
+//  - histórico de sessões encerradas (connectedAt/disconnectedAt/duration),
+//    persistido em disco, últimas SESSIONS_HISTORY_MAX
 const dataDir = path.join(__dirname, 'data');
 const sessionsFile = path.join(dataDir, 'node-sessions.json');
 if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
@@ -73,6 +119,17 @@ let closedSessions = []; // [{ nodeId, connectedAt, disconnectedAt, durationSec 
 const connectedAt = new Map(); // nodeId -> ISO timestamp da conexão atual
 const knownNodeIds = new Set(); // todo nodeId que já se registrou alguma vez (ativo ou não)
 
+// ============ POSSE DE nodeId (anti-hijack/anti-spoof) ============
+// nodeId -> pubkey (base58) que provou posse desse nodeId assinando ele
+// com a chave da wallet (mesmo esquema já usado pro sistema de pontos:
+// points.verifyOwnership). O PRIMEIRO a provar posse de um nodeId "trava"
+// ele pra aquela pubkey; qualquer register/heartbeat futuro pra esse mesmo
+// nodeId PRECISA vir assinado pela mesma wallet, senão é rejeitado.
+// Sem isso, tanto o `register` do WebSocket quanto o `/directory/heartbeat`
+// aceitavam qualquer nodeId auto-declarado sem prova nenhuma — bastava
+// alguém mandar `{type:'register', nodeId:'<nodeId de outra pessoa>'}` pra
+// sequestrar sessão/relay daquele nó, ou floodar o directory de PC nodes
+// com entradas falsas.
 const nodeOwners = new Map();
 
 // Janela de tolerância do `seq` assinado no heartbeat (anti-replay). Generosa
@@ -125,7 +182,14 @@ function verifyAndBindOwnership(nodeId, pubkey, sig, signedMessage) {
   }
   let valid = false;
   try {
-   
+    // FIX: o nó de PC NÃO assina o nodeId cru no heartbeat — ele assina
+    // `heartbeat:<nodeId>:<seq>` (ver signHeartbeat no index.js do node).
+    // Como aqui só se verificava contra o nodeId, TODO heartbeat caía em
+    // assinatura inválida -> 401 -> nó nunca entrava no diretório, nunca
+    // recebia relayAssignments e nunca acumulava pontos de banda.
+    // `signedMessage` deixa cada chamador dizer o que foi realmente assinado;
+    // sem ele o comportamento antigo (mensagem = nodeId) continua valendo,
+    // que é o caso do `register` via WebSocket.
     valid = points.verifyOwnership(pubkey, signedMessage || nodeId, sig);
   } catch (_) {
     valid = false;
@@ -187,197 +251,7 @@ function readJsonBody(req, maxBytes = 1024 * 16) {
 // verdade se a lista vier vazia ou nenhum nó de PC responder.
 const DIRECTORY_TTL_MS = Number(process.env.DIRECTORY_TTL_MS || 45_000); // sem heartbeat por esse tempo = considerado offline
 
-
-const LIVE_PUSH_SECRET = process.env.LIVE_PUSH_SECRET || null;
 const pcDirectory = new Map(); // nodeId (do diretório) -> { ...info, lastSeen }
-
-
-
-const liveStreamIndex = new Map();
-
-const relayAssignments = new Map();
-const RELAY_ASSIGN_TTL_MS = 90_000;
-const MIN_LIVE_REPLICAS = 2;
-
-// streamPath -> Set<ws> de players que pediram pra saber onde esse
-// stream está sendo servido agora (case 'watch_live' mais abaixo).
-const liveWatchers = new Map();
-
-function pullUrlFor(entry, streamPath) {
-  // play não exige auth (auth.play=false no media.js do node), então a
-  // URL de pull não precisa ser assinada — só a de push (transmitir).
-  return `http://${entry.publicHost}:${entry.mediaHttpPort}${streamPath}.flv`;
-}
-
-function notifyLiveWatchers(streamPath, payload) {
-  const set = liveWatchers.get(streamPath);
-  if (!set || set.size === 0) return;
-  const data = JSON.stringify(payload);
-  for (const ws of set) {
-    if (ws.readyState === WebSocket.OPEN) ws.send(data);
-  }
-}
-
-/**
- * Dentre os nodes que JÁ servem essa live, devolve o de maior folga
- * real (via nodeCapacity, que olha CPU/bitrate real do heartbeat) —
- * ou null se nenhum tiver vaga agora (todos no teto/degradados).
- */
-function pickServingEntry(streamPath) {
-  const rec = liveStreamIndex.get(streamPath);
-  if (!rec || rec.servers.size === 0) return null;
-  const best = nodeCapacity.pickBestNodeForLive([...rec.servers.keys()]);
-  if (!best) return null;
-  return rec.servers.get(best.nodeId) || null;
-}
-
-function liveLocationPayload(streamPath, entry) {
-  return {
-    type: 'live_location', streamPath, nodeId: entry.nodeId,
-    publicHost: entry.publicHost, mediaHttpPort: entry.mediaHttpPort,
-    pullUrl: pullUrlFor(entry, streamPath), kbps: entry.kbps,
-  };
-}
-
-/**
- * Escolhe onde mandar um espectador novo. Se todo mundo que já serve
- * essa live estiver sem folga, tenta ligar um relay novo (node de PC
- * ocioso que ainda não serve essa live) pra crescer a capacidade —
- * mas isso é assíncrono (só acontece no próximo heartbeat do node
- * escolhido), então devolve o melhor node disponível AGORA mesmo que
- * ele já esteja no teto (leve sobrecarga temporária é melhor que
- * recusar o espectador).
- */
-function bestEntryForWatcher(streamPath) {
-  const rec = liveStreamIndex.get(streamPath);
-  if (!rec || rec.servers.size === 0) return null;
-
-  const withSlot = pickServingEntry(streamPath);
-  if (withSlot) return withSlot;
-
-  // ninguém com folga: tenta crescer, e enquanto isso usa quem já serve
-  // (o de maior availableSlots relativo, mesmo negativo/zerado)
-  ensureRelayCapacity(streamPath, rec);
-  let fallback = null;
-  for (const nodeId of rec.servers.keys()) {
-    const snap = nodeCapacity.snapshot(nodeId);
-    if (!fallback || (snap?.availableSlots ?? -Infinity) > (fallback.snap?.availableSlots ?? -Infinity)) {
-      fallback = { entry: rec.servers.get(nodeId), snap };
-    }
-  }
-  return fallback ? fallback.entry : rec.servers.values().next().value;
-}
-
-/**
- * Pede a um node de PC ocioso (mediaCapable, ainda não servindo essa
- * live) pra puxar o stream de quem já serve e republicar localmente.
- * Não faz nada de fato aqui — só registra a intenção; quem executa é
- * o próprio node de PC, lendo `relayAssignments` na resposta do heartbeat.
- */
-function ensureRelayCapacity(streamPath, rec) {
-  // já tem um relay pendente pra essa live? não empilha outro em cima
-  for (const a of relayAssignments.values()) {
-    if (a.streamPath === streamPath) return;
-  }
-  const source = rec.servers.values().next().value; // qualquer um que já serve, serve de fonte
-  if (!source) return;
-
-  pruneDirectory();
-  const candidates = [...pcDirectory.values()].filter(
-    (n) => n.mediaCapable && n.mediaHttpPort && n.mediaRtmpPort && n.mediaSecret && !rec.servers.has(n.nodeId)
-  );
-  if (candidates.length === 0) return; // não tem node ocioso sobrando agora
-
-  const pick = nodeCapacity.pickBestNodeForLive(candidates.map((n) => n.nodeId));
-  const chosenId = pick ? pick.nodeId : candidates[0].nodeId; // node nunca visto: chute conservador (ver pickBestNodeForLive)
-  relayAssignments.set(chosenId, {
-    streamPath,
-    pullUrl: pullUrlFor(source, streamPath),
-    assignedAt: Date.now(),
-  });
-}
-
-/**
- * Chamado no fim de cada resposta de heartbeat: devolve pro node quais
- * relays ele deve estar rodando agora (normalmente 0 ou 1). Também
- * limpa instruções velhas que nunca foram confirmadas (node offline,
- * falhou o pull, etc.) pra não deixar lixo acumulando.
- */
-function relayAssignmentsFor(nodeId) {
-  const now = Date.now();
-  for (const [id, a] of relayAssignments) {
-    if (now - a.assignedAt > RELAY_ASSIGN_TTL_MS) relayAssignments.delete(id);
-  }
-  const mine = relayAssignments.get(nodeId);
-  return mine ? [{ streamPath: mine.streamPath, pullUrl: mine.pullUrl }] : [];
-}
-
-/**
- * Atualiza o índice central a partir do `liveStreamsHealth` que veio num
- * heartbeat. `nodeInfo` é a entry já normalizada do pcDirectory (tem
- * publicHost/mediaHttpPort). Cada node reportando um streamPath — seja
- * ele a origem ou um relay que puxou de outro — só entra na lista de
- * servidores daquela live; não sobrescreve mais os outros.
- */
-function applyLiveHealth(nodeId, nodeInfo, liveStreamsHealth) {
-  const now = Date.now();
-  const reportedPaths = new Set();
-
-  for (const item of Array.isArray(liveStreamsHealth) ? liveStreamsHealth : []) {
-    const streamPath = String(item?.streamPath || '').trim();
-    if (!streamPath || !streamPath.startsWith('/')) continue; // evita entradas malformadas/injeção de chave estranha
-    const kbps = Number(item.kbps) || 0;
-    reportedPaths.add(streamPath);
-
-    let rec = liveStreamIndex.get(streamPath);
-    const isFirstEver = !rec || rec.servers.size === 0;
-    if (!rec) { rec = { servers: new Map() }; liveStreamIndex.set(streamPath, rec); }
-
-    rec.servers.set(nodeId, {
-      nodeId, publicHost: nodeInfo.publicHost, mediaHttpPort: nodeInfo.mediaHttpPort,
-      kbps, lastHealthAt: now,
-    });
-
-    // relay que a gente mesmo pediu já entrou no ar pra esse streamPath:
-    // a instrução cumpriu o papel dela, pode sumir.
-    const pending = relayAssignments.get(nodeId);
-    if (pending && pending.streamPath === streamPath) relayAssignments.delete(nodeId);
-
-    // só avisa os watchers quando a live aparece pela primeira vez —
-    // um relay novo entrando não deve "pular" quem já está assistindo
-    // bem de outro node; espectadores novos já são roteados pro node
-    // certo na hora que pedem (watch_live / live/where).
-    if (isFirstEver) {
-      notifyLiveWatchers(streamPath, liveLocationPayload(streamPath, rec.servers.get(nodeId)));
-    }
-
-    // replicação proativa: não espera espectador nenhum pedir — se essa
-    // live ainda não tem o mínimo de réplicas, já tenta puxar mais um
-    // node ocioso agora. ensureRelayCapacity já deduplica (não empilha
-    // 2 pedidos pro mesmo streamPath), então é seguro chamar a cada
-    // heartbeat até completar MIN_LIVE_REPLICAS.
-    if (rec.servers.size < MIN_LIVE_REPLICAS) {
-      ensureRelayCapacity(streamPath, rec);
-    }
-  }
-
-  // qualquer streamPath que ESTE node servia antes e não reportou mais
-  // agora terminou localmente ali (encerrou a live ou o relay caiu).
-  for (const [streamPath, rec] of liveStreamIndex) {
-    if (rec.servers.has(nodeId) && !reportedPaths.has(streamPath)) {
-      rec.servers.delete(nodeId);
-      if (rec.servers.size === 0) {
-        liveStreamIndex.delete(streamPath);
-        notifyLiveWatchers(streamPath, { type: 'live_offline', streamPath });
-      } else {
-        // ainda tem quem sirva essa live — só realoca pro melhor node
-        // atual pra não deixar ninguém preso na URL de um node que caiu.
-        const next = pickServingEntry(streamPath) || rec.servers.values().next().value;
-        if (next) notifyLiveWatchers(streamPath, liveLocationPayload(streamPath, next));
-      }
-    }
-  }
-}
 
 // ---- Geolocalização por IP (base local geoip-lite, sem chamada externa) ----
 // Usada pra ordenar /directory/nodes pelo nó de PC mais perto de quem tá
@@ -418,29 +292,11 @@ function geoRecordOf(ip) {
   return { lat: g.lat, lon: g.lon, region: g.city ? `${g.city}, ${g.country || '?'}` : (g.country || null) };
 }
 
-function clearLiveStreamsOfNode(nodeId) {
-  relayAssignments.delete(nodeId);
-  for (const [streamPath, rec] of liveStreamIndex) {
-    if (!rec.servers.has(nodeId)) continue;
-    rec.servers.delete(nodeId);
-    if (rec.servers.size === 0) {
-      liveStreamIndex.delete(streamPath);
-      notifyLiveWatchers(streamPath, { type: 'live_offline', streamPath });
-    } else {
-      const next = pickServingEntry(streamPath) || rec.servers.values().next().value;
-      if (next) notifyLiveWatchers(streamPath, liveLocationPayload(streamPath, next));
-    }
-  }
-}
-
 function pruneDirectory() {
   const now = Date.now();
   for (const [id, info] of pcDirectory) {
     if (now - info.lastSeen > DIRECTORY_TTL_MS) {
       pcDirectory.delete(id);
-      // node sumiu sem mandar DELETE (crash/queda) — as lives que ele
-      // servia ficariam "fantasma" no índice pra sempre se não limpar aqui.
-      clearLiveStreamsOfNode(id);
     }
   }
 }
@@ -558,7 +414,7 @@ async function resolveAndValidateHost(host) {
 
 /**
  * Teste de alcance genérico via TCP puro — usado pra portas que não
- * falam STUN (ex.: RTMP da camada de live streaming). Só tenta abrir
+ * falam STUN. Só tenta abrir
  * a conexão TCP; se conectar, a porta está alcançável de fora.
  */
 function probeTcpReachability(host, port, timeoutMs = 3000) {
@@ -671,13 +527,6 @@ const httpServer = http.createServer((req, res) => {
       const turnUser = String(body.turnUser || '').slice(0, 128);
       const turnSecret = String(body.turnSecret || '').slice(0, 128);
       const turnCapable = body.turnCapable === true; // o próprio nó já fez o probe antes de mandar
-      const mediaCapable = body.mediaCapable === true;
-      const mediaRtmpPort = Number(body.mediaRtmpPort) || null;
-      const mediaHttpPort = Number(body.mediaHttpPort) || null;
-      // faltava: o node manda isso desde sempre, mas o server descartava.
-      // Sem guardar, o server nunca consegue mintar uma URL de push
-      // assinada em nome de um publisher (item 9 — ver /live/push-url).
-      const mediaSecret = String(body.mediaSecret || '').slice(0, 256);
 
       if (!nodeId || !publicHost || !httpPort || !turnPort || !turnUser || !turnSecret) {
         return jsonResponse(res, 400, { ok: false, error: 'campos obrigatórios: nodeId, publicHost, httpPort, turnPort, turnUser, turnSecret' });
@@ -707,35 +556,12 @@ const httpServer = http.createServer((req, res) => {
 
       pcDirectory.set(nodeId, {
         nodeId, publicHost, httpPort, turnPort, turnUser, turnSecret, turnCapable,
-        mediaCapable, mediaRtmpPort, mediaHttpPort, mediaSecret,
         remoteIp, geo,
         firstSeen: pcDirectory.get(nodeId)?.firstSeen || new Date().toISOString(),
         lastSeen: Date.now(),
       });
 
-      // Item 8: processa a saúde de live que o node já manda (antes isso
-      // era ignorado). liveStreamsHealth vem de mediaLayer.getHealthSnapshot()
-      // no index.js — lista de streamPath+kbps que esse node está servindo
-      // agora mesmo.
-      if (mediaCapable && mediaHttpPort) {
-        // alimenta o score de capacidade (nodeCapacity.js) com os sinais
-        // crus que o node já manda — antes esse módulo existia mas
-        // nunca era chamado, então o teto de lives nunca era calculado
-        // de verdade. É esse score que decide quem tem folga em
-        // pickServingEntry/ensureRelayCapacity.
-        nodeCapacity.recordHeartbeat(nodeId, {
-          cpuLoadPercent: Number(body.cpuLoadPercent) || 0,
-          activeLiveCount: Number(body.activeLiveCount) || 0,
-          liveStreamsHealth: Array.isArray(body.liveStreamsHealth) ? body.liveStreamsHealth : [],
-        });
-        applyLiveHealth(nodeId, { publicHost, mediaHttpPort }, body.liveStreamsHealth);
-      }
-
-      // instrução de relay pendente pra esse node (ver ensureRelayCapacity)
-      // — vai junto da resposta do heartbeat, sem precisar de canal novo.
-      const relayAssignmentsOut = mediaCapable ? relayAssignmentsFor(nodeId) : [];
-
-      return jsonResponse(res, 200, { ok: true, ttlMs: DIRECTORY_TTL_MS, relayAssignments: relayAssignmentsOut });
+      return jsonResponse(res, 200, { ok: true, ttlMs: DIRECTORY_TTL_MS });
     }).catch((err) => jsonResponse(res, 400, { ok: false, error: err.message }));
     return;
   }
@@ -759,90 +585,25 @@ const httpServer = http.createServer((req, res) => {
         if (!ownership.ok) return jsonResponse(res, 401, { ok: false, error: ownership.error });
       }
       pcDirectory.delete(nodeId);
-      clearLiveStreamsOfNode(nodeId);
       return jsonResponse(res, 200, { ok: true });
     }).catch(() => jsonResponse(res, 200, { ok: true }));
     return;
   }
 
-  // Fallback REST do índice central (item 8) — pro player conseguir um
-  // primeiro fix antes de abrir o WS, ou pra debug/admin. A fonte de
-  // verdade em tempo real continua sendo o push via WS (watch_live).
-  if (req.url.startsWith('/live/where')) {
-    if (rateLimited(`live-where:${clientIp(req)}`, 30, 10_000)) return rateLimitResponse(res);
-    const { searchParams } = new URL(req.url, 'http://localhost');
-    const streamPath = (searchParams.get('streamPath') || '').trim();
-    if (!streamPath) return jsonResponse(res, 400, { ok: false, error: 'streamPath obrigatório' });
-    const entry = bestEntryForWatcher(streamPath);
-    if (!entry) return jsonResponse(res, 404, { ok: false, error: 'stream não encontrado/offline' });
-    return jsonResponse(res, 200, {
-      ok: true, streamPath, nodeId: entry.nodeId, publicHost: entry.publicHost,
-      mediaHttpPort: entry.mediaHttpPort, pullUrl: pullUrlFor(entry, streamPath), kbps: entry.kbps,
-    });
-  }
-
-  if (req.url === '/live/list') {
-    if (rateLimited(`live-list:${clientIp(req)}`, 10, 10_000)) return rateLimitResponse(res);
-    const streams = [...liveStreamIndex.entries()].map(([streamPath, rec]) => {
-      const entry = pickServingEntry(streamPath) || rec.servers.values().next().value;
-      return {
-        streamPath, nodeId: entry.nodeId, kbps: entry.kbps, pullUrl: pullUrlFor(entry, streamPath),
-        serverCount: rec.servers.size,
-      };
-    });
-    return jsonResponse(res, 200, { ok: true, streams });
-  }
-
- 
-  //   exp = unix seconds, até ~10min no futuro
-  //   sig = hex(HMAC_SHA256(`${streamPath}:${exp}`, LIVE_PUSH_SECRET))
-  //   POST /live/push-url  { streamPath, exp, sig, nodeId? }
-  if (req.url === '/live/push-url' && req.method === 'POST') {
-    if (rateLimited(`live-push-url:${clientIp(req)}`, 20, 60_000)) return rateLimitResponse(res);
-    if (!LIVE_PUSH_SECRET) {
-      return jsonResponse(res, 503, { ok: false, error: 'LIVE_PUSH_SECRET não configurado no server — endpoint desligado' });
-    }
-    readJsonBody(req).then((body) => {
-      const streamPath = String(body.streamPath || '').trim();
-      const exp = Number(body.exp);
-      const sig = String(body.sig || '');
-      const requestedNodeId = body.nodeId ? String(body.nodeId).trim() : null;
-
-      if (!streamPath || !streamPath.startsWith('/')) {
-        return jsonResponse(res, 400, { ok: false, error: 'streamPath inválido' });
-      }
-      if (!Number.isFinite(exp) || exp < Date.now() / 1000 || exp > Date.now() / 1000 + 600) {
-        return jsonResponse(res, 400, { ok: false, error: 'exp expirado ou longe demais no futuro (máx. 10min)' });
-      }
-
-      const expected = crypto.createHmac('sha256', LIVE_PUSH_SECRET).update(`${streamPath}:${exp}`).digest('hex');
-      const expectedBuf = Buffer.from(expected, 'hex');
-      const sigBuf = Buffer.from(sig, 'hex');
-      // timingSafeEqual explode se os tamanhos diferirem — trata isso como
-      // "não bate" em vez de deixar a exceção vazar como erro 500
-      const sigOk = expectedBuf.length === sigBuf.length && crypto.timingSafeEqual(expectedBuf, sigBuf);
-      if (!sigOk) return jsonResponse(res, 401, { ok: false, error: 'sig inválida' });
-
-      // escolhe o node: um específico (se pedido e ainda vivo/apto), ou
-      // qualquer node com camada de mídia ligada — mesma lista que
-      // /directory/nodes usaria, só filtrando por mediaCapable
-      pruneDirectory();
-      let node = null;
-      if (requestedNodeId) {
-        const candidate = pcDirectory.get(requestedNodeId);
-        if (candidate && candidate.mediaCapable && candidate.mediaSecret) node = candidate;
-      } else {
-        node = [...pcDirectory.values()].find((n) => n.mediaCapable && n.mediaSecret && n.mediaRtmpPort);
-      }
-      if (!node) return jsonResponse(res, 503, { ok: false, error: 'nenhum node de mídia disponível agora' });
-
-      const urlExp = Math.floor(Date.now() / 1000) + 3600; // validade da própria URL de push, não do token do PHP
-      const hash = crypto.createHash('md5').update(`${streamPath}-${urlExp}-${node.mediaSecret}`).digest('hex');
-      const pushUrl = `rtmp://${node.publicHost}:${node.mediaRtmpPort}${streamPath}?sign=${urlExp}-${hash}`;
-
-      return jsonResponse(res, 200, { ok: true, nodeId: node.nodeId, publicHost: node.publicHost, mediaRtmpPort: node.mediaRtmpPort, streamPath, pushUrl, expiresAt: urlExp });
-    }).catch((err) => jsonResponse(res, 400, { ok: false, error: err.message }));
-    return;
+  // GET /directory/owners — nodeId -> pubkey da wallet que PROVOU posse dele (nodeOwners).
+  // O gateway usa isso pra creditar o pagamento de entrega P2P na carteira do dono do celular
+  // (o recibo do player só diz "node-175151"). Liga/desliga por SIGNALING_OWNERS_TOKEN: sem a env var a
+  // rota responde 503 (fail-closed) — ela liga nó a carteira, então nunca fica aberta por padrão.
+  if (parsedUrl.pathname === '/directory/owners' && req.method === 'GET') {
+    const want = process.env.SIGNALING_OWNERS_TOKEN;
+    if (!want) return jsonResponse(res, 503, { ok: false, error: 'SIGNALING_OWNERS_TOKEN não configurado no signaling.' });
+    const given = String(req.headers['x-owners-token'] || '');
+    const h = (v) => crypto.createHash('sha256').update(String(v)).digest();
+    if (!crypto.timingSafeEqual(h(given), h(want))) return jsonResponse(res, 401, { ok: false, error: 'X-Owners-Token ausente ou inválido' });
+    if (rateLimited(`owners:${clientIp(req)}`, 30, 60_000)) return rateLimitResponse(res);
+    const owners = {};
+    for (const [nodeId, pubkey] of nodeOwners) if (!isInfraNodeId(nodeId)) owners[nodeId] = pubkey;
+    return jsonResponse(res, 200, { ok: true, count: Object.keys(owners).length, owners });
   }
 
   // GET /directory/geo — celulares ONLINE agora + cidade/lat/lon aproximados (geoip-lite).
@@ -888,9 +649,8 @@ const httpServer = http.createServer((req, res) => {
       list.sort(() => Math.random() - 0.5);
     }
 
-    const nodes = list.map(({ nodeId, publicHost, httpPort, turnPort, turnUser, turnSecret, turnCapable, mediaCapable, mediaRtmpPort, mediaHttpPort, lastSeen, geo }) => ({
+    const nodes = list.map(({ nodeId, publicHost, httpPort, turnPort, turnUser, turnSecret, turnCapable, lastSeen, geo }) => ({
       nodeId, publicHost, httpPort, turnPort, turnUser, turnSecret, turnCapable,
-      mediaCapable, mediaRtmpPort, mediaHttpPort,
       // cidade/país só como debug/exibição no painel — não é dado sensível,
       // é a mesma info que qualquer geolocalização por IP pública já expõe
       region: geo ? `${geo.city || '?'}, ${geo.country || '?'}` : null,
@@ -1102,46 +862,6 @@ wss.on('connection', (ws, req) => {
         break;
       }
 
-      case 'watch_live': {
-        // Item 9 (lado player): quem quer assistir um streamPath assina
-        // aqui e passa a receber 'live_location' sempre que esse stream
-        // aparecer/migrar de node, e 'live_offline' quando parar. Sem
-        // polling — é só push. Por IP (não por nodeId) porque o player
-        // pode nem ter passado por 'register'.
-        if (rateLimited(`watch-live:${connIp}`, 20, 10_000)) return;
-        const streamPath = String(msg.streamPath || '').trim();
-        if (!streamPath || !streamPath.startsWith('/')) return;
-        // teto por conexão: um player normal assiste 1 (ou poucos, se
-        // tiver múltiplos players na mesma página); sem isso um socket
-        // hostil poderia assinar milhares de streamPaths e inflar os
-        // Sets de liveWatchers pra sempre.
-        if ((ws._watching?.size || 0) >= 20) return;
-        if (!liveWatchers.has(streamPath)) liveWatchers.set(streamPath, new Set());
-        liveWatchers.get(streamPath).add(ws);
-        (ws._watching || (ws._watching = new Set())).add(streamPath);
-
-        // resposta imediata com o estado atual, pra não esperar o
-        // próximo heartbeat só pra saber se já tá ao vivo ou não. Aqui é
-        // onde a folga real decide: se todo mundo que já serve essa live
-        // estiver no teto, isso também dispara a criação de um relay novo
-        // (ensureRelayCapacity, dentro de bestEntryForWatcher).
-        const entry = bestEntryForWatcher(streamPath);
-        if (entry) {
-          send(ws, liveLocationPayload(streamPath, entry));
-        } else {
-          send(ws, { type: 'live_offline', streamPath });
-        }
-        break;
-      }
-
-      case 'unwatch_live': {
-        const streamPath = String(msg.streamPath || '').trim();
-        if (!streamPath) return;
-        liveWatchers.get(streamPath)?.delete(ws);
-        ws._watching?.delete(streamPath);
-        break;
-      }
-
       case 'relay_response': {
         if (typeof msg.to !== 'string') return;
         const target = registry.get(msg.to);
@@ -1163,14 +883,6 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
-    // player desconectou — some das listas de watchers de qualquer
-    // streamPath que ele tava acompanhando (senão vaza Set() com ws
-    // morto pra sempre, e notifyLiveWatchers tenta mandar em socket fechado)
-    if (ws._watching) {
-      for (const streamPath of ws._watching) {
-        liveWatchers.get(streamPath)?.delete(ws);
-      }
-    }
     if (selfNodeId && registry.get(selfNodeId) === ws) {
       registry.delete(selfNodeId);
       nodeGeoIndex.delete(selfNodeId);
@@ -1210,3 +922,4 @@ httpServer.listen(PORT, () => {
   console.log(`Relay server rodando na porta ${PORT} (ws://0.0.0.0:${PORT})`);
   proofPoints.start();
 });
+

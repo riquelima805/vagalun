@@ -1,0 +1,26 @@
+# Segredos NUNCA entram na imagem: variáveis vêm de `env_file`/`-e` em tempo de execução.
+.env
+.env.*
+!.env.example
+
+# Dependências são instaladas dentro do build
+node_modules
+client/node_modules
+client/dist
+
+# Estado local: vive em volume, não na imagem
+data
+sites
+uploads
+drafts
+**/site-keys.json
+
+# Lixo de desenvolvimento
+test
+.git
+.gitignore
+*.log
+*.md
+!docs/**
+Dockerfile
+docker-compose*.yml

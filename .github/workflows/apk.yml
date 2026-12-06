@@ -1,47 +1,41 @@
-name: Build Android Debug APK and Publish Release
+name: Gerar APK
 
 on:
-  push:
-    branches: [ "main", "master" ]
+  workflow_dispatch: # Permite rodar manualmente na aba Actions
 
 permissions:
-  contents: write
+  contents: write # Permissão para criar a Release e anexar o APK
 
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+    - name: Baixar o código do repositório
+      uses: actions/checkout@v4
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
+    - name: Configurar o Java (JDK)
+      uses: actions/setup-java@v3
+      with:
+        java-version: '17'
+        distribution: 'temurin'
 
-      - name: Setup Gradle 8.7
-        uses: gradle/actions/setup-gradle@v3
-        with:
-          gradle-version: '8.7'
+    - name: Configurar o Gradle
+      uses: gradle/actions/setup-gradle@v3
+      with:
+        gradle-version: '8.7'
 
-      # Gera o debug.keystore na raiz para satisfazer a signingConfig 'githubKey'
-      - name: Generate Debug Keystore
-        run: |
-          keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+    - name: Compilar o APK de Teste (Debug)
+      run: gradle assembleDebug
 
-      - name: Build Debug APK
-        run: gradle assembleDebug
-
-      - name: Publish to GitHub Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: "v1.0.${{ github.run_number }}"
-          name: "Debug Build #${{ github.run_number }}"
-          body: "APK gerado automaticamente pelo GitHub Actions."
-          draft: false
-          prerelease: true
-          files: app/build/outputs/apk/debug/app-debug.apk
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - name: Publicar APK na aba Releases
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: "v1.0-${{ github.run_number }}"
+        name: "Build APK #${{ github.run_number }}"
+        body: "APK gerado  via GitHub Actions (Versão Debug)."
+        draft: false
+        prerelease: false
+        files: app/build/outputs/apk/debug/*.apk
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

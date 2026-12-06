@@ -288,4 +288,5 @@ async function deleteFileFromNodes(file) {
 module.exports = {
   coveringBlocks, fetchBlockPlaintext, rangeChunks, getRangeBuffer, blockCache, shardKeyFor, deleteFileFromNodes,
   newCtx, summarizeCtx, getShardRangeFromPeer, putShardToPeer, deleteShardFromPeer, replicateViaPeer,
+  getRelayClient,
 };

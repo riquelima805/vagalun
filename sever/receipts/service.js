@@ -73,12 +73,14 @@ function createReceiptService({ registry, hosting = null, dir = process.env.RECE
       }
       const items = [...byDomain.values()].map((d) => ({ ...d, usd: usdForBytes(d.bytes) }));
       const resp = await hosting.charge(batch.id, items); // se lançar: o lote fica pendente e repete com o MESMO id
-      const ratio = new Map((resp.results || []).map((r) => [r.domain, r.requestedUsd > 0 ? Math.min(1, r.chargedUsd / r.requestedUsd) : 0]));
+      // Autoritativo: o que o hosting realmente cobrou por domínio (ele usa o bitrate real do vídeo).
+      const charged = new Map((resp.results || []).map((r) => [r.domain, Math.max(0, Number(r.chargedUsd) || 0)]));
 
       let paidUsd = 0;
       const byKey = {}, byUnclaimed = {};
       for (const l of batch.lines) {
-        const credit = usdForBytes(l.bytes) * (ratio.get(l.domain) || 0) * NODE_SHARE; // só o que o dono REALMENTE pagou
+        const dom = byDomain.get(l.domain);
+        const credit = dom && dom.bytes > 0 ? (charged.get(l.domain) || 0) * (l.bytes / dom.bytes) * NODE_SHARE : 0; // só o que o dono REALMENTE pagou
         if (credit <= 0) continue;
         const key = resolvePayoutKey(l.node);
         if (key) byKey[key] = (byKey[key] || 0) + credit; else byUnclaimed[l.node] = (byUnclaimed[l.node] || 0) + credit;

@@ -5,6 +5,7 @@
 import { PlaybackEngine, fetchFileViaP2P } from './engine.js';
 import { buildControls } from './controls.js';
 import { AdManager } from './adManager.js';
+import { vglAttachReport } from './report.js';
 import './styles.css';
 
 const VERSION =
@@ -26,6 +27,7 @@ class VagalunPlayer {
    * @param {string} [options.preload]
    * @param {number} [options.resumeTime]
    * @param {string} [options.playerId] - usado pra namespacear volume/qualidade salvos no localStorage
+   * @param {string} [options.reportUrl] - URL do POST de denúncia (padrão: /report no servidor que serve o vídeo)
    * @param {object} [options.ads]
    * @param {object} [options.ads.preroll] - config de anúncio em vídeo pra tocar antes do conteúdo
    * @param {string} [options.ads.prerollVast] - alternativa: URL de tag VAST pro pre-roll
@@ -98,8 +100,25 @@ class VagalunPlayer {
     }
 
     if (options.ads && (options.ads.preroll || options.ads.prerollVast)) {
-      this._playPreroll();
+      this._schedulePreroll(options);
     }
+
+    // Denunciar: item no menu de configurações (manda pro gateway; ver gateway/reports.js)
+    vglAttachReport(this);
+  }
+
+  // Pre-roll no PLAY do espectador, não no carregamento da página: (1) o play é um gesto do usuário, então o
+  // anúncio toca com som (autoplay com som é bloqueado pelo navegador e deixava tela preta); (2) não gasta
+  // impressão/ad request de quem só abriu a página. Com autoplay (mudo) o anúncio roda direto, como antes.
+  _schedulePreroll(options) {
+    if (options.autoplay) { this._playPreroll(); return; }
+    const onFirstPlay = () => {
+      this.video.removeEventListener('play', onFirstPlay);
+      if (this._destroyed) return;
+      this.video.pause();
+      this._playPreroll();
+    };
+    this.video.addEventListener('play', onFirstPlay);
   }
 
   async _playPreroll() {

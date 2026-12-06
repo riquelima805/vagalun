@@ -1,0 +1,29 @@
+# Nada de segredo, dado de execução ou peso inútil entra na imagem.
+**/node_modules
+**/.git
+**/.env
+**/.env.*
+!**/.env.example
+**/*.env
+**/*.keystore
+**/site-keys.json
+**/admin.json
+**/data
+**/backups
+**/gateway-data.json
+sever/points-ledger.json
+sever/epochs
+sever/hosting/client
+sever/hosting/uploads
+sever/hosting/sites
+sever/hosting/drafts
+sever/cdn-panel
+node pc (####)
+node lua
+solana progran
+app
+player
+assets
+lab-node/data
+lab-node/native/vl-host
+lab-node/native/*.o

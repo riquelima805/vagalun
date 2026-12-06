@@ -127,20 +127,17 @@ function addProofPoints(pubkey, proofCount) {
 
 // ------------------------------------------------------------------
 // Pontos de BANDA — fonte separada de uptime, é o que paga o node de
-// PC (STUN/TURN relay + tráfego de live). Mobile ganha por uptime,
-// PC ganha por bytes de verdade que passaram por ele. Guardamos os
-// dois tipos de banda separados (relay vs live) porque no futuro cada
-// um pode ter um preço/epoch diferente (você já falou em 70/30 vindo
-// de fontes diferentes: hospedagem vs live vs relay TURN).
+// PC (STUN/TURN relay). Mobile ganha por uptime, PC ganha por bytes
+// de verdade que passaram por ele. A entrega de vídeo (recibos) é paga
+// por outro caminho: ver receipts/ (deliveryLedger).
 // ------------------------------------------------------------------
 const POINTS_PER_GB_RELAY = Number(process.env.POINTS_PER_GB_RELAY || 10);
-const POINTS_PER_GB_LIVE = Number(process.env.POINTS_PER_GB_LIVE || 10);
 const BYTES_PER_GB = 1024 * 1024 * 1024;
 
 function ensureBandwidthEntry(pubkey) {
   const entry = ensureEntry(pubkey);
   if (!entry.bandwidth) {
-    entry.bandwidth = { relayBytesTotal: 0, liveBytesTotal: 0, isPcNode: true };
+    entry.bandwidth = { relayBytesTotal: 0, isPcNode: true };
   }
   return entry;
 }
@@ -157,15 +154,6 @@ function addRelayBandwidth(pubkey, deltaBytes) {
   const entry = ensureBandwidthEntry(pubkey);
   entry.bandwidth.relayBytesTotal += deltaBytes;
   entry.points += (deltaBytes / BYTES_PER_GB) * POINTS_PER_GB_RELAY;
-  entry.lastSeen = Date.now();
-}
-
-/** Igual acima, mas pra tráfego de live (RTMP ingest + HTTP-FLV egress). */
-function addLiveBandwidth(pubkey, deltaBytes) {
-  if (!deltaBytes || deltaBytes <= 0) return;
-  const entry = ensureBandwidthEntry(pubkey);
-  entry.bandwidth.liveBytesTotal += deltaBytes;
-  entry.points += (deltaBytes / BYTES_PER_GB) * POINTS_PER_GB_LIVE;
   entry.lastSeen = Date.now();
 }
 
@@ -202,7 +190,6 @@ module.exports = {
   onSessionEnd,
   addProofPoints,
   addRelayBandwidth,
-  addLiveBandwidth,
   markPointsPaid,
   getUnpaidPoints,
   getEntry,

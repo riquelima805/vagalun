@@ -1,0 +1,22 @@
+# Nó Functions Lab em Node.js (Lua 5.4 em sandbox + SQLite por cliente).
+# Espera a pasta lab-node/ na raiz do repositório. Build a partir da RAIZ:  docker build -f docker/Dockerfile.labnode .
+FROM node:20-bookworm-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends gcc make libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY lab-node/native ./native
+RUN make -C native            # compila o vl-host (SQLite leva ~30 s a 2 min)
+
+FROM node:20-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends tini && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY lab-node/package.json lab-node/package-lock.json ./
+RUN npm ci --omit=dev
+COPY lab-node/src ./src
+COPY --from=build /src/native/vl-host ./native/vl-host
+COPY docker/labnode-entrypoint.js ./entrypoint.js
+RUN mkdir -p /data && chown -R node:node /data /app
+USER node
+ENV DATA_DIR=/data ENV_FILE=/nonexistent
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "--max-old-space-size=128", "entrypoint.js"]

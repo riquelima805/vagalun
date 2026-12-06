@@ -1,0 +1,14 @@
+{
+  "name": "vagalun-lab-node",
+  "version": "1.0.0",
+  "description": "Nó Node.js do Vagalun Functions Lab (backend Lua + SQLite por cliente) para VPS. Mesmo protocolo do nó Android.",
+  "main": "src/index.js",
+  "scripts": {
+    "build": "make -C native",
+    "start": "node --max-old-space-size=128 src/index.js",
+    "test": "node test/run.js"
+  },
+  "engines": { "node": ">=18" },
+  "dependencies": { "ws": "^8.18.0" },
+  "license": "UNLICENSED"
+}
